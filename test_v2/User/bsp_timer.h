@@ -13,22 +13,35 @@ extern "C" {
 #define SPEED_PULSE_PPR         60U
 #endif
 
-/* 定时器引脚映射 (PA0 -> TIMER1_CH0 / TIMER4_CH0) */
+/* 定时器引脚映射 (Input1: PA15 -> TIMER1_CH0, Input2: PA3 -> TIMER1_CH3) */
 #define SPEED_TIMER_RCU         RCU_TIMER1
 #define SPEED_TIMER             TIMER1
 #define SPEED_TIMER_GPIO_RCU    RCU_GPIOA
 #define SPEED_TIMER_GPIO_PORT   GPIOA
-#define SPEED_TIMER_PIN         GPIO_PIN_0
+#define SPEED_TIMER_PIN         GPIO_PIN_15
+#define SPEED_TIMER_PIN2        GPIO_PIN_3
 #define SPEED_TIMER_AF          GPIO_AF_1
 #define SPEED_TIMER_CHANNEL     TIMER_CH_0
+#define SPEED_TIMER_CHANNEL2    TIMER_CH_3
 #define SPEED_TIMER_IRQn        TIMER1_IRQn
 
+/* 通道索引定义 */
+#define SPEED_CH_IN1            0U  /* PA15 / Input1 */
+#define SPEED_CH_IN2            1U  /* PA3  / Input2 */
+
 /* 驱动接口声明 */
-void  bsp_timer_init(void);
-float bsp_timer_get_speed_rpm(void);
-void  bsp_timer_set_ppr(uint16_t ppr);
+void     bsp_timer_init(void);
+float    bsp_timer_get_freq_hz(uint8_t ch);
+float    bsp_timer_get_speed_rpm(void);
+float    bsp_timer_get_speed_rpm_ch(uint8_t ch);
+void     bsp_timer_set_ppr(uint16_t ppr);
 uint32_t bsp_timer_get_total_pulses(void);
-void  bsp_timer_irq_handler(void);
+uint32_t bsp_timer_get_total_pulses_ch(uint8_t ch);
+void     bsp_timer_irq_handler(void);
+
+/* 测速频率测试日志任务 */
+void     app_task_speed_test(void *pvParameters);
+void     bsp_timer_create_test_task(uint32_t priority);
 
 #ifdef __cplusplus
 }

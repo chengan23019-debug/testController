@@ -10,6 +10,7 @@
 #include "bsp_cs1237.h"
 #include "bsp_timer.h"
 #include "bsp_jsy_mk1031.h"
+#include "bsp_rs485_tc.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -134,4 +135,15 @@ void TIMER1_IRQHandler(void)
 void USART1_IRQHandler(void)
 {
     jsy_mk1031_uart_isr();
+}
+
+/*!
+    \brief      this function handles USART5 interrupt for Shanhexing Thermocouple RS485 Module
+    \param[in]  none
+    \param[out] none
+    \retval     none
+*/
+void USART5_IRQHandler(void)
+{
+    rs485_tc_uart_isr();
 }

@@ -5,18 +5,18 @@
 #include <stdint.h>
 
 /* GPIO Pin Configuration for CS1237 */
-#define CS1237_CLK_RCU       RCU_GPIOF
-#define CS1237_CLK_PORT      GPIOF
+#define CS1237_CLK_RCU       RCU_GPIOE
+#define CS1237_CLK_PORT      GPIOE
 #define CS1237_CLK_PIN       GPIO_PIN_6
 
-#define CS1237_DOUT_RCU      RCU_GPIOF
-#define CS1237_DOUT_PORT     GPIOF
-#define CS1237_DOUT_PIN      GPIO_PIN_7
+#define CS1237_DOUT_RCU      RCU_GPIOE
+#define CS1237_DOUT_PORT     GPIOE
+#define CS1237_DOUT_PIN      GPIO_PIN_5
 
-/* EXTI Configuration for DOUT (PF7 -> EXTI7) */
-#define CS1237_EXTI_PORT_SOURCE   EXTI_SOURCE_GPIOF
-#define CS1237_EXTI_PIN_SOURCE    EXTI_SOURCE_PIN7
-#define CS1237_EXTI_LINE          EXTI_7
+/* EXTI Configuration for DOUT (PE5 -> EXTI5) */
+#define CS1237_EXTI_PORT_SOURCE   EXTI_SOURCE_GPIOE
+#define CS1237_EXTI_PIN_SOURCE    EXTI_SOURCE_PIN5
+#define CS1237_EXTI_LINE          EXTI_5
 #define CS1237_EXTI_IRQn          EXTI5_9_IRQn
 
 /* CS1237 SPI commands (7-bit commands) */
@@ -113,5 +113,11 @@ void torque_filter_push_isr(int32_t raw_adc);
 int32_t torque_filter_get_averaged(void);
 float cs1237_get_filtered_torque_nm(float coeff);
 void cs1237_exti_isr(void);
+
+/* 调试状态查询与测试日志任务 */
+uint32_t cs1237_get_isr_count(void);
+uint8_t cs1237_get_init_reg(void);
+void app_task_cs1237_test(void *pvParameters);
+void cs1237_create_test_task(uint32_t priority);
 
 #endif /* BSP_CS1237_H */

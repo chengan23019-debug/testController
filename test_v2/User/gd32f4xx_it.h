@@ -58,5 +58,7 @@ void PendSV_Handler(void);
 void SysTick_Handler(void);
 /* this function handles USART1 exception */
 void USART1_IRQHandler(void);
+/* this function handles USART5 exception */
+void USART5_IRQHandler(void);
 
 #endif /* GD32F4XX_IT_H */

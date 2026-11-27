@@ -305,13 +305,16 @@ void app_task_jsy_mk1031(void *pvParameters)
     bool poll_ret;
     (void)pvParameters;
     (void)poll_ret;
+    (void)print_cnt;
+    (void)cur_data;
 
-    printf("[JSY-1031] Task Started and Running!\r\n");
+    // printf("[JSY-1031] Task Started and Running!\r\n");
 
     for (;;) {
         /* 单次轮询: 最大等待 120ms */
         poll_ret = jsy_mk1031_poll_sync(slave_addr, 120);
 
+#if 0   /* 临时屏蔽 JSY-1031 周期打印日志 */
         /* 首次立即打印，之后每 5 次循环 (约 1 秒) 打印一次 */
         if (print_cnt == 0 || print_cnt >= 5U) {
             print_cnt = 1U;
@@ -338,6 +341,7 @@ void app_task_jsy_mk1031(void *pvParameters)
         } else {
             print_cnt++;
         }
+#endif
 
         /* 轮询间隔延时 100ms */
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -353,6 +357,8 @@ void jsy_mk1031_create_task(uint32_t priority)
 {
     BaseType_t ret;
     ret = xTaskCreate(app_task_jsy_mk1031, "JSY_MK1031", 1024, NULL, priority, NULL);
+    (void)ret;
+#if 0
     if (ret != pdPASS) {
         printf("[ERROR] Failed to create JSY_MK1031 Task! ret = %d (Free Heap: %u bytes)\r\n", 
                (int)ret, (unsigned int)xPortGetFreeHeapSize());
@@ -360,4 +366,5 @@ void jsy_mk1031_create_task(uint32_t priority)
         printf("JSY_MK1031 Task Created (Stack: 1024, Priority: %u, Free Heap: %u bytes)\r\n", 
                (unsigned int)priority, (unsigned int)xPortGetFreeHeapSize());
     }
+#endif
 }

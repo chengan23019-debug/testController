@@ -43,6 +43,7 @@
 #include "bsp_cs1238.h"
 #include "bsp_hlw8112.h"
 #include "bsp_jsy_mk1031.h"
+#include "bsp_rs485_tc.h"
 #include "bsp_timer.h"
 #include "bsp_sdram.h"
 #include "lwip_demo.h"
@@ -174,6 +175,7 @@ static void app_task_led(void *pvParameters)
 */
 int main(void)
 {
+    nvic_priority_group_set(NVIC_PRIGROUP_PRE4_SUB0);
     systick_config();
     usart_debug_init(115200);
 
@@ -183,9 +185,10 @@ int main(void)
     bsp_sdram_init();
     bsp_sdram_test();
 
-    /* 2. Initialize CS1237 24-bit ADC (Torque, 640Hz + EXTI7) */
+    /* 2. Initialize CS1237 24-bit ADC (Torque, 640Hz + EXTI5) */
     cs1237_init();
-    printf("CS1237 Torque ADC Initialized (CLK: PF6, DOUT: PF7, SPEED: 640Hz, EXTI7 Enabled)\r\n");
+    // printf("CS1237 Torque ADC Initialized (CLK: PE6, DOUT: PE5, SPEED: 640Hz, EXTI5 Enabled, Reg: 0x%02X)\r\n",
+    //        (unsigned int)cs1237_get_init_reg());
 
     /* 3. Initialize CS1238 Dual-Channel 24-bit ADC (DC V/I, 640Hz) */
     cs1238_init();
@@ -197,11 +200,15 @@ int main(void)
 
     /* 4.1 Initialize JSY-MK-1031 AC/DC Metering Module (USART1: PD5-TX, PD6-RX, 9600 8-N-1) */
     bsp_jsy_mk1031_init(9600);
-    printf("JSY-MK-1031 Meter Initialized (USART1: PD5-TX, PD6-RX, 9600 8-N-1)\r\n");
+    // printf("JSY-MK-1031 Meter Initialized (USART1: PD5-TX, PD6-RX, 9600 8-N-1)\r\n");
 
-    /* 5. Initialize Speed Measurement Hardware Timer (TIMER1 / PA0) */
+    /* 4.2 Initialize Shanhexing Thermocouple RS485 Module (USART5: PG14-TX, PG9-RX, 9600 8-N-1) */
+    bsp_rs485_tc_init(RS485_TC_DEFAULT_BAUD);
+    // printf("RS485 Thermocouple Initialized (USART5: PG14-TX, PG9-RX, 9600 8-N-1)\r\n");
+
+    /* 5. Initialize Speed Measurement Hardware Timer (TIMER1: PA15-IN1/CH0, PA3-IN2/CH3) */
     bsp_timer_init();
-    printf("Speed Timer Input Capture Initialized (PA0, TIMER1_CH0, HW Digital Filter Enabled)\r\n");
+    printf("Speed Timer Input Capture Initialized (IN1: PA15/CH0, IN2: PA3/CH3, HW Digital Filter Enabled)\r\n");
 
     /* 6. Initialize LAN8702/LAN8720 Ethernet Driver */
     if (LAN8702_OK == bsp_lan8702_init()) {
@@ -220,7 +227,7 @@ int main(void)
     /* === 临时 DAC 50mA 输出测试方法 (0.05V -> 50mA) === */
     bsp_dac_init();
     bsp_dac_set_voltage(1, 0.2f);  /* 通道0 (PA4) 输出 50mV，恒流源输出 50mA */
-    printf("[TEST] DAC0 (PA4) set to 0.05V (approx 50mA constant current)\r\n");
+    printf("[TEST] DAC0 (PA4) set to 0.00V (approx 50mA constant current)\r\n");
 
     printf("Creating FreeRTOS Application Tasks...\r\n");
 
@@ -232,6 +239,15 @@ int main(void)
 
     /* Create JSY-MK-1031 Modbus Meter Background Polling Task (Priority 5, Stack 1024) */
     jsy_mk1031_create_task(5);
+
+    /* Create Shanhexing Thermocouple RS485 Polling & Test Task (Priority 5, Stack 1024) */
+    rs485_tc_create_test_task(5);
+
+    /* Create CS1237 Torque ADC Periodic Test Log Task (Priority 4, Stack 512) */
+    // cs1237_create_test_task(4);
+
+    /* Create Speed Frequency/RPM Periodic Test Log Task (Priority 4, Stack 512) */
+    bsp_timer_create_test_task(4);
 
     /* 临时屏蔽测功机任务，防止它在空闲模式下把 DAC 刷新回 0V */
     // xTaskCreate(app_task_dyno_control, "DynoCtrlTask", 1024, NULL, 5, NULL);

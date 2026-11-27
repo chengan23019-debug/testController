@@ -1,5 +1,9 @@
 #include "bsp_cs1237.h"
 #include <stdlib.h>
+#include <stdio.h>
+
+#include "FreeRTOS.h"
+#include "task.h"
 
 /* Global state tracking for CS1237 */
 static cs1237_pga_t   sg_current_pga   = CS1237_PGA_128X;
@@ -9,6 +13,11 @@ static cs1237_vref_t  sg_current_vref  = CS1237_VREF_ON;
 
 /* 16点环形缓冲区实例 */
 static torque_ring_buffer_t g_torque_buf = {0};
+
+/* 调试统计变量 */
+static volatile uint32_t sg_cs1237_isr_count = 0;
+static volatile int32_t  sg_cs1237_last_raw  = 0;
+static uint8_t           sg_cs1237_init_reg  = 0;
 
 /* Clock delay helper */
 static void cs1237_delay_us(uint32_t us)
@@ -96,22 +105,25 @@ void cs1237_init(void)
     /* Default configuration: PGA 128X, 640Hz (Doc requirement), Channel A, VREF On */
     cs1237_configure(CS1237_PGA_128X, CS1237_SPEED_640HZ, CS1237_CH_A, CS1237_VREF_ON);
 
+    /* Read back configuration register before enabling EXTI (expected: 0x2C) */
+    sg_cs1237_init_reg = cs1237_read_reg();
+
     /* Initialize EXTI interrupt for DOUT falling edge */
     cs1237_exti_init();
 }
 
 /**
- * @brief Initialize EXTI Falling Edge Interrupt for CS1237 DOUT (PF7)
+ * @brief Initialize EXTI Falling Edge Interrupt for CS1237 DOUT (PE5)
  */
 void cs1237_exti_init(void)
 {
     /* Enable SYSCFG clock */
     rcu_periph_clock_enable(RCU_SYSCFG);
 
-    /* Connect EXTI Line 7 to GPIO Port F */
+    /* Connect EXTI Line 5 to GPIO Port E */
     syscfg_exti_line_config(CS1237_EXTI_PORT_SOURCE, CS1237_EXTI_PIN_SOURCE);
 
-    /* Configure EXTI Line 7 for Falling Edge */
+    /* Configure EXTI Line 5 for Falling Edge */
     exti_init(CS1237_EXTI_LINE, EXTI_INTERRUPT, EXTI_TRIG_FALLING);
     exti_interrupt_flag_clear(CS1237_EXTI_LINE);
 
@@ -221,6 +233,8 @@ void cs1237_exti_isr(void)
 
         if (CS1237_DOUT_R() == RESET) {
             int32_t raw = cs1237_read_27pulse_fast();
+            sg_cs1237_last_raw = raw;
+            sg_cs1237_isr_count++;
             torque_filter_push_isr(raw);
         }
 
@@ -589,4 +603,79 @@ float cs1237_raw_to_voltage_mv(int32_t raw_val, cs1237_pga_t pga, float vref_vol
     /* Full scale voltage for differential input = (Vref / 2.0) / Gain */
     float full_scale_mv = (vref_volts * 1000.0f / 2.0f) / (float)mult;
     return ((float)raw_val / 8388607.0f) * full_scale_mv;
+}
+
+/**
+ * @brief Get total EXTI5 ISR sample count
+ */
+uint32_t cs1237_get_isr_count(void)
+{
+    return sg_cs1237_isr_count;
+}
+
+/**
+ * @brief Get configuration register value read back during cs1237_init()
+ */
+uint8_t cs1237_get_init_reg(void)
+{
+    return sg_cs1237_init_reg;
+}
+
+/**
+ * @brief FreeRTOS 后台周期打印 CS1237 采样与状态测试日志 (1Hz)
+ */
+void app_task_cs1237_test(void *pvParameters)
+{
+    uint32_t cycle = 0;
+    uint32_t last_isr_cnt = 0;
+    uint32_t curr_isr_cnt = 0;
+    uint32_t sample_rate_hz = 0;
+    int32_t  last_raw = 0;
+    int32_t  avg_raw = 0;
+    float    voltage_mv = 0.0f;
+    float    torque_nm = 0.0f;
+    uint8_t  dout_lvl = 0;
+
+    (void)pvParameters;
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    for (;;) {
+        cycle++;
+        curr_isr_cnt   = sg_cs1237_isr_count;
+        sample_rate_hz = curr_isr_cnt - last_isr_cnt;
+        last_isr_cnt   = curr_isr_cnt;
+
+        last_raw   = sg_cs1237_last_raw;
+        avg_raw    = torque_filter_get_averaged();
+        voltage_mv = cs1237_raw_to_voltage_mv(avg_raw, sg_current_pga, 3.3f);
+        torque_nm  = voltage_mv * DYN_TORQUE_COEFF;
+        dout_lvl   = (CS1237_DOUT_R() == SET) ? 1U : 0U;
+
+        printf("[CS1237 #%u] Reg:0x%02X | ISR:%u (%u Hz) | LastRaw:%ld | AvgRaw:%ld | Volt:%.4f mV | Torque:%.4f N.m | DOUT:%u\r\n",
+               (unsigned int)cycle,
+               (unsigned int)sg_cs1237_init_reg,
+               (unsigned int)curr_isr_cnt,
+               (unsigned int)sample_rate_hz,
+               (long)last_raw,
+               (long)avg_raw,
+               voltage_mv,
+               torque_nm,
+               (unsigned int)dout_lvl);
+
+        if (sample_rate_hz == 0U) {
+            printf("[CS1237 #%u] WARN: No EXTI5 sample in last 1s (check PE6-CLK, PE5-DOUT, power & GND)\r\n",
+                   (unsigned int)cycle);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+/**
+ * @brief 创建并启动 CS1237 测试日志任务
+ */
+void cs1237_create_test_task(uint32_t priority)
+{
+    xTaskCreate(app_task_cs1237_test, "CS1237_TestTask", 512, NULL, priority, NULL);
 }
