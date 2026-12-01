@@ -281,11 +281,16 @@ void app_task_speed_test(void *pvParameters)
         rpm2  = (sg_ppr > 0U) ? ((freq2 * 60.0f) / (float)sg_ppr) : 0.0f;
         p2    = bsp_timer_get_total_pulses_ch(SPEED_CH_IN2);
 
-        printf("[SPEED #%u] IN1(PA15): %.2f Hz (%.1f RPM, P:%u, Pin:%u, Edge:%u) | IN2(PA3): %.2f Hz (%.1f RPM, P:%u, Pin:%u, Edge:%u) | dCNT:%u\r\n",
-               (unsigned int)cycle,
-               freq1, rpm1, (unsigned int)p1, (unsigned int)pin1, (unsigned int)edge1,
-               freq2, rpm2, (unsigned int)p2, (unsigned int)pin2, (unsigned int)edge2,
-               (unsigned int)dcnt);
+        // printf("[SPEED #%u] IN1(PA15): %.2f Hz (%.1f RPM, P:%u, Pin:%u, Edge:%u) | IN2(PA3): %.2f Hz (%.1f RPM, P:%u, Pin:%u, Edge:%u) | dCNT:%u\r\n",
+        //        (unsigned int)cycle,
+        //        freq1, rpm1, (unsigned int)p1, (unsigned int)pin1, (unsigned int)edge1,
+        //        freq2, rpm2, (unsigned int)p2, (unsigned int)pin2, (unsigned int)edge2,
+        //        (unsigned int)dcnt);
+        (void)dcnt;
+        (void)rpm1;
+        (void)rpm2;
+        (void)p1;
+        (void)p2;
 
         vTaskDelay(pdMS_TO_TICKS(960));
     }
