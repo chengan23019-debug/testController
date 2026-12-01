@@ -191,12 +191,12 @@ int main(void)
     //        (unsigned int)cs1237_get_init_reg());
 
     /* 3. Initialize CS1238 Dual-Channel 24-bit ADC (DC V/I, 640Hz) */
-    cs1238_init();
-    printf("CS1238 DC ADC Initialized (CLK: PF8, DOUT: PF9, SPEED: 640Hz, Isolated Clock)\r\n");
+    // cs1238_init();
+    // printf("CS1238 DC ADC Initialized (CLK: PF8, DOUT: PF9, SPEED: 640Hz, Isolated Clock)\r\n");
 
     /* 4. Initialize HLW8112 AC Metering Peripheral (Fast SPI 1us) */
-    hlw8112_init();
-    printf("HLW8112 AC Metering Initialized (CS: PB5, SCLK: PB6, SDI: PB7, SDO: PB8, EN: PB9)\r\n");
+    // hlw8112_init();
+    // printf("HLW8112 AC Metering Initialized (CS: PB5, SCLK: PB6, SDI: PB7, SDO: PB8, EN: PB9)\r\n");
 
     /* 4.1 Initialize JSY-MK-1031 AC/DC Metering Module (USART1: PD5-TX, PD6-RX, 9600 8-N-1) */
     bsp_jsy_mk1031_init(9600);
