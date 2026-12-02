@@ -57,8 +57,9 @@
  * Checksum options:
  * 开启软件校验和计算，彻底消除硬件 MAC 卸载引擎在 UDP/DHCP 广播报文 (0.0.0.0:68 -> 255.255.255.255:67)
  * 计算 Pseudo-header 异常导致的路由器/DHCP 服务器丢包问题。
+ * 注意：icmp.c 中使用 #ifdef CHECKSUM_BY_HARDWARE 判断，故关闭硬件校验和时需注释掉该宏（不能定义为 0）。
  */
-#define CHECKSUM_BY_HARDWARE    0
+/* #define CHECKSUM_BY_HARDWARE    0 */
 
 #define CHECKSUM_GEN_IP         1
 #define CHECKSUM_GEN_UDP        1

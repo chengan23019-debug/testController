@@ -316,7 +316,7 @@ int bsp_lan8720_send_packet(uint8_t *p_buf, uint16_t len)
     }
 
     if (SUCCESS == enet_frame_transmit(p_buf, (uint32_t)len)) {
-        printf("[ETH DMA] Transmitted %d bytes\r\n", len);
+        // printf("[ETH DMA] Transmitted %d bytes\r\n", len);
         return LAN8720_OK;
     } else {
         return LAN8720_ERROR;
@@ -341,17 +341,17 @@ uint16_t bsp_lan8720_receive_packet(uint8_t *p_buf, uint16_t max_len)
         return 0U;
     }
 
-    printf("[RX DESC] status: 0x%08lX\r\n", dma_current_rxdesc->status);
+    // printf("[RX DESC] status: 0x%08lX\r\n", dma_current_rxdesc->status);
 
     /* Copy received packet to user buffer */
     if (SUCCESS == enet_frame_receive(p_buf, frame_len)) {
-        printf("[ETH DMA] Received %d bytes\r\n", frame_len);
+        // printf("[ETH DMA] Received %d bytes\r\n", frame_len);
 
-        printf("[ETH RX %dB]: ", frame_len);
-        for (i = 0U; i < (frame_len < 42U ? frame_len : 42U); i++) {
-            printf("%02X ", p_buf[i]);
-        }
-        printf("\r\n");
+        // printf("[ETH RX %dB]: ", frame_len);
+        // for (i = 0U; i < (frame_len < 42U ? frame_len : 42U); i++) {
+        //     printf("%02X ", p_buf[i]);
+        // }
+        // printf("\r\n");
 
         return (uint16_t)frame_len;
     }

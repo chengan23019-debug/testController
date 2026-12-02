@@ -19,6 +19,12 @@ virtualFolder:
         - path: ../User/bsp_lan8720.c
         - path: ../User/bsp_cs1237.c
         - path: ../User/bsp_hlw8112.c
+        - path: ../User/bsp_io.c
+        - path: ../User/bsp_flash_cfg.c
+        - path: ../User/app_dyno_global.c
+        - path: ../User/app_dyno_control.c
+        - path: ../User/app_safety_monitor.c
+        - path: ../User/app_protocol_binary.c
       folders: []
     - name: Firmware
       files:
@@ -27,6 +33,8 @@ virtualFolder:
         - path: ../Firmware/GD32F4xx_standard_peripheral/Source/gd32f4xx_misc.c
         - path: ../Firmware/GD32F4xx_standard_peripheral/Source/gd32f4xx_usart.c
         - path: ../Firmware/GD32F4xx_standard_peripheral/Source/gd32f4xx_dac.c
+        - path: ../Firmware/GD32F4xx_standard_peripheral/Source/gd32f4xx_fmc.c
+        - path: ../Firmware/GD32F4xx_standard_peripheral/Source/gd32f4xx_fwdgt.c
       folders: []
     - name: CMSIS
       files:

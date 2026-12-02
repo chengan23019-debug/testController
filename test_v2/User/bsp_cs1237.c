@@ -19,6 +19,12 @@ static volatile uint32_t sg_cs1237_isr_count = 0;
 static volatile int32_t  sg_cs1237_last_raw  = 0;
 static uint8_t           sg_cs1237_init_reg  = 0;
 
+/* 160Hz 控制环 4 点去尖峰均值与任务通知 */
+static TaskHandle_t      sg_ctrl_task_handle = NULL;
+static int32_t           sg_4pt_window[4]    = {0};
+static uint8_t           sg_4pt_idx          = 0U;
+static volatile int32_t  sg_160hz_avg_raw    = 0;
+
 /* Clock delay helper */
 static void cs1237_delay_us(uint32_t us)
 {
@@ -221,26 +227,73 @@ float cs1237_get_filtered_torque_nm(float coeff)
     return mv * coeff;
 }
 
+void cs1237_register_ctrl_task(void *task_handle)
+{
+    sg_ctrl_task_handle = (TaskHandle_t)task_handle;
+}
+
+float cs1237_get_latest_mv(void)
+{
+    int32_t raw;
+    exti_interrupt_disable(CS1237_EXTI_LINE);
+    raw = sg_160hz_avg_raw;
+    exti_interrupt_enable(CS1237_EXTI_LINE);
+    return cs1237_raw_to_voltage_mv(raw, sg_current_pga, 3.3f);
+}
+
+float cs1237_get_160hz_torque_nm(float zero_mv, float gain)
+{
+    float mv = cs1237_get_latest_mv();
+    return (mv - zero_mv) * gain;
+}
+
 /**
  * @brief EXTI5_9 IRQ Handler subroutine for CS1237 DOUT falling edge
  */
 void cs1237_exti_isr(void)
 {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    int32_t raw;
+    int32_t min_v, max_v, sum_v;
+    uint8_t i;
+
     if (RESET != exti_interrupt_flag_get(CS1237_EXTI_LINE)) {
         /* 1. 立即暂时关闭 EXTI 中断，防止在移位读取 24bit 数据时 DOUT 引脚跳变产生 EXTI 嵌套中断风暴 */
         exti_interrupt_disable(CS1237_EXTI_LINE);
         exti_interrupt_flag_clear(CS1237_EXTI_LINE);
 
         if (CS1237_DOUT_R() == RESET) {
-            int32_t raw = cs1237_read_27pulse_fast();
+            raw = cs1237_read_27pulse_fast();
             sg_cs1237_last_raw = raw;
             sg_cs1237_isr_count++;
             torque_filter_push_isr(raw);
+
+            /* 4 点去尖峰均值 (640Hz -> 160Hz) 并唤醒 Task_Control */
+            sg_4pt_window[sg_4pt_idx++] = raw;
+            if (sg_4pt_idx >= 4U) {
+                sg_4pt_idx = 0U;
+                min_v = sg_4pt_window[0];
+                max_v = sg_4pt_window[0];
+                sum_v = sg_4pt_window[0];
+                for (i = 1U; i < 4U; i++) {
+                    int32_t v = sg_4pt_window[i];
+                    if (v < min_v) min_v = v;
+                    if (v > max_v) max_v = v;
+                    sum_v += v;
+                }
+                sg_160hz_avg_raw = (sum_v - min_v - max_v) / 2;
+
+                if (sg_ctrl_task_handle != NULL &&
+                    xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) {
+                    vTaskNotifyGiveFromISR(sg_ctrl_task_handle, &xHigherPriorityTaskWoken);
+                }
+            }
         }
 
         /* 2. 发送完 27 个脉冲后 DOUT 已释放为高电平，彻底清除期间产生的所有挂起标志并重新使能 */
         exti_interrupt_flag_clear(CS1237_EXTI_LINE);
         exti_interrupt_enable(CS1237_EXTI_LINE);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
     }
 }
 

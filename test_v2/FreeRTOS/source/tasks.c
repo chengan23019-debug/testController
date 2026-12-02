@@ -402,6 +402,36 @@ BaseType_t xTaskNotifyGive( TaskHandle_t xTaskToNotify )
 	return pdPASS;
 }
 
+void vTaskNotifyGiveFromISR( TaskHandle_t xTaskToNotify, BaseType_t * pxHigherPriorityTaskWoken )
+{
+	TCB_t *pxTCB = ( TCB_t * ) xTaskToNotify;
+	UBaseType_t uxSavedInterruptStatus;
+
+	if( pxHigherPriorityTaskWoken != NULL )
+	{
+		*pxHigherPriorityTaskWoken = pdFALSE;
+	}
+
+	if( pxTCB == NULL )
+	{
+		return;
+	}
+
+	uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
+	{
+		pxTCB->ulNotifiedValue[ 0 ]++;
+		pxTCB->ucNotifyState[ 0 ] = 1;
+		if( pxHigherPriorityTaskWoken != NULL && pxCurrentTCB != NULL )
+		{
+			if( pxTCB->uxPriority > pxCurrentTCB->uxPriority )
+			{
+				*pxHigherPriorityTaskWoken = pdTRUE;
+			}
+		}
+	}
+	taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
+}
+
 uint32_t ulTaskNotifyTake( BaseType_t xClearCountOnExit, TickType_t xTicksToWait )
 {
 	uint32_t ulReturn;

@@ -8,6 +8,7 @@
 #include "systick.h"
 #include "app_dyno_global.h"
 #include "app_protocol_binary.h"
+#include "bsp_flash_cfg.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 static struct tcp_pcb *g_client_pcb = NULL;
 static tcp_client_state_t g_client_state = TCP_CLIENT_DISCONNECTED;
 static uint32_t g_last_reconnect_tick = 0;
+static uint32_t g_reconnect_backoff_ms = 1000U;
 
 static struct ip_addr g_server_ip;
 static uint16_t g_server_port = TCP_CLIENT_DEFAULT_SERVER_PORT;
@@ -35,25 +37,28 @@ static err_t app_tcp_client_sent(void *arg, struct tcp_pcb *tpcb, u16_t len);
 */
 void tcp_client_app_init(void)
 {
-    IP4_ADDR(&g_server_ip, 
-             TCP_CLIENT_DEFAULT_SERVER_IP0, 
-             TCP_CLIENT_DEFAULT_SERVER_IP1, 
-             TCP_CLIENT_DEFAULT_SERVER_IP2, 
-             TCP_CLIENT_DEFAULT_SERVER_IP3);
-    g_server_port = TCP_CLIENT_DEFAULT_SERVER_PORT;
+    const dyno_persist_cfg_t *cfg = bsp_flash_cfg_get();
+
+    IP4_ADDR(&g_server_ip,
+             cfg->server_ip[0],
+             cfg->server_ip[1],
+             cfg->server_ip[2],
+             cfg->server_ip[3]);
+    g_server_port = cfg->server_port;
 
     g_client_state = TCP_CLIENT_DISCONNECTED;
     g_client_pcb = NULL;
     g_last_reconnect_tick = 0;
+    g_reconnect_backoff_ms = 1000U;
     g_is_burst_transmitting = false;
 
     proto_bin_parser_init(&g_bin_parser);
 
     printf("[TCP Client] Initialized. Target Center Server: %d.%d.%d.%d:%d\r\n",
-           TCP_CLIENT_DEFAULT_SERVER_IP0,
-           TCP_CLIENT_DEFAULT_SERVER_IP1,
-           TCP_CLIENT_DEFAULT_SERVER_IP2,
-           TCP_CLIENT_DEFAULT_SERVER_IP3,
+           (uint8_t)(g_server_ip.addr),
+           (uint8_t)(g_server_ip.addr >> 8),
+           (uint8_t)(g_server_ip.addr >> 16),
+           (uint8_t)(g_server_ip.addr >> 24),
            g_server_port);
 }
 
@@ -79,10 +84,13 @@ void tcp_client_set_server(uint8_t ip0, uint8_t ip1, uint8_t ip2, uint8_t ip3, u
 */
 static err_t app_tcp_client_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
 {
+    uint8_t reg_buf[64];
+    uint32_t reg_len;
     (void)arg;
 
     if (err == ERR_OK) {
         g_client_state = TCP_CLIENT_CONNECTED;
+        g_reconnect_backoff_ms = 1000U;
 
         /* 核心优化 1: 立即彻底禁用 Nagle 算法，消除 40ms~200ms 的推流抖动 */
         tcp_nagle_disable(tpcb);
@@ -93,6 +101,15 @@ static err_t app_tcp_client_connected(void *arg, struct tcp_pcb *tpcb, err_t err
         tcp_sent(tpcb, app_tcp_client_sent);
 
         proto_bin_parser_init(&g_bin_parser);
+        app_dyno_refresh_eth_hb();
+
+        /* 建连首帧立即发送 CMD_REGISTER (0x03) 注册包 */
+        reg_len = proto_bin_pack_register(g_telemetry_seq++, reg_buf, sizeof(reg_buf));
+        if (reg_len > 0U && tcp_sndbuf(tpcb) >= reg_len) {
+            if (tcp_write(tpcb, reg_buf, (u16_t)reg_len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                tcp_output(tpcb);
+            }
+        }
 
         printf("[TCP Client] Connected to Center Server (%d.%d.%d.%d:%d) successfully! (Nagle Disabled)\r\n",
                (uint8_t)(g_server_ip.addr),
@@ -117,27 +134,28 @@ static err_t app_tcp_client_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p
     uint8_t ack_buf[64];
     uint32_t ack_len = 0;
     uint8_t *payload_ptr;
+    struct pbuf *q;
     u16_t i;
 
     (void)arg;
 
     if (p != NULL) {
         tcp_recved(tpcb, p->tot_len);
-        payload_ptr = (uint8_t *)p->payload;
 
-        /* 逐字节传入二进制协议状态机解析 */
-        for (i = 0; i < p->len; i++) {
-            if (proto_bin_parse_byte(&g_bin_parser, payload_ptr[i])) {
-                /* 解析出一帧完整合法命令帧，进行业务处理 */
-                ack_len = sizeof(ack_buf);
-                proto_bin_process_frame(g_bin_parser.cmd_id, g_bin_parser.seq, 
-                                        g_bin_parser.payload_buf, g_bin_parser.rx_len, 
-                                        ack_buf, &ack_len);
+        /* 逐 pbuf 链、逐字节传入二进制协议状态机解析 */
+        for (q = p; q != NULL; q = q->next) {
+            payload_ptr = (uint8_t *)q->payload;
+            for (i = 0; i < q->len; i++) {
+                if (proto_bin_parse_byte(&g_bin_parser, payload_ptr[i])) {
+                    ack_len = sizeof(ack_buf);
+                    proto_bin_process_frame(g_bin_parser.cmd_id, g_bin_parser.seq,
+                                            g_bin_parser.payload_buf, g_bin_parser.rx_len,
+                                            ack_buf, &ack_len);
 
-                /* 发送 ACK 响应 */
-                if (ack_len > 0) {
-                    tcp_write(tpcb, ack_buf, (u16_t)ack_len, TCP_WRITE_FLAG_COPY);
-                    tcp_output(tpcb);
+                    if (ack_len > 0U && tcp_sndbuf(tpcb) >= ack_len) {
+                        tcp_write(tpcb, ack_buf, (u16_t)ack_len, TCP_WRITE_FLAG_COPY);
+                        tcp_output(tpcb);
+                    }
                 }
             }
         }
@@ -205,9 +223,15 @@ void tcp_client_app_poll(void)
     switch (g_client_state) {
         case TCP_CLIENT_DISCONNECTED:
         case TCP_CLIENT_RETRY_WAIT:
-            /* 每隔 3000ms 尝试自动重连中心服务器 */
-            if ((now - g_last_reconnect_tick) >= TCP_CLIENT_RECONNECT_INTERVAL_MS) {
+            /* 指数退避自动重连中心服务器 (1s -> 2s -> 4s -> 8s) */
+            if ((now - g_last_reconnect_tick) >= g_reconnect_backoff_ms) {
                 g_last_reconnect_tick = now;
+                if (g_reconnect_backoff_ms < 8000U) {
+                    g_reconnect_backoff_ms <<= 1;
+                    if (g_reconnect_backoff_ms > 8000U) {
+                        g_reconnect_backoff_ms = 8000U;
+                    }
+                }
 
                 if (g_client_pcb != NULL) {
                     tcp_abort(g_client_pcb);
@@ -252,8 +276,8 @@ static uint32_t g_telemetry_sent_count = 0;
 */
 void tcp_client_send_telemetry(void)
 {
-    dyno_system_status_t status;
-    uint8_t tx_buf[128];
+    dyno_telemetry_snapshot_t snap;
+    uint8_t tx_buf[80];
     uint32_t tx_len;
     err_t err;
 
@@ -265,10 +289,10 @@ void tcp_client_send_telemetry(void)
         return;
     }
 
-    app_dyno_get_status(&status);
-    tx_len = proto_bin_pack_telemetry(g_telemetry_seq++, &status, tx_buf, sizeof(tx_buf));
+    app_dyno_get_snapshot(&snap);
+    tx_len = proto_bin_pack_telemetry(g_telemetry_seq++, &snap, tx_buf, sizeof(tx_buf));
 
-    if (tx_len > 0) {
+    if (tx_len > 0U) {
         if (tcp_sndbuf(g_client_pcb) >= tx_len) {
             err = tcp_write(g_client_pcb, tx_buf, (u16_t)tx_len, TCP_WRITE_FLAG_COPY);
             if (err == ERR_OK) {

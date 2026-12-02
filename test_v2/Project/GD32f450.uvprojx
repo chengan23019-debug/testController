@@ -444,6 +444,21 @@
               <FilePath>..\User\app_dyno_control.c</FilePath>
             </File>
             <File>
+              <FileName>app_safety_monitor.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\app_safety_monitor.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_io.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\bsp_io.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_flash_cfg.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\bsp_flash_cfg.c</FilePath>
+            </File>
+            <File>
               <FileName>app_protocol_binary.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\app_protocol_binary.c</FilePath>
@@ -502,6 +517,16 @@
               <FileName>gd32f4xx_dac.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Firmware\GD32F4xx_standard_peripheral\Source\gd32f4xx_dac.c</FilePath>
+            </File>
+            <File>
+              <FileName>gd32f4xx_fmc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Firmware\GD32F4xx_standard_peripheral\Source\gd32f4xx_fmc.c</FilePath>
+            </File>
+            <File>
+              <FileName>gd32f4xx_fwdgt.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Firmware\GD32F4xx_standard_peripheral\Source\gd32f4xx_fwdgt.c</FilePath>
             </File>
             <File>
               <FileName>gd32f4xx_enet.c</FileName>

@@ -1,279 +1,488 @@
 /**
   ******************************************************************************
   * @file    app_dyno_global.c
-  * @brief   测功机全局数据中心与状态控制实现 (ARMCC V5 兼容)
+  * @brief   测功机全局实时数据池与控制上下文实现 (零锁临界区拷贝, ARMCC V5 兼容)
   ******************************************************************************
   */
 
 #include "app_dyno_global.h"
 #include "FreeRTOS.h"
-#include "semphr.h"
+#include "task.h"
 #include <string.h>
 
-/* 全局数据单例及互斥锁 */
-static dyno_system_status_t g_dyno_status;
-static dyno_pid_config_t     g_torque_pid_cfg;
-static dyno_pid_config_t     g_power_pid_cfg;
-static SemaphoreHandle_t     g_dyno_mutex = NULL;
+static dyno_telemetry_snapshot_t g_snapshot;
+static dyno_ctrl_ctx_t           g_ctrl_ctx;
+static dyno_pid_config_t         g_pid_cfgs[DYNO_PID_LOOP_COUNT];
+
+static uint32_t get_now_ms(void)
+{
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) {
+        return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    }
+    return 0U;
+}
+
+static uint8_t build_io_status_byte(uint8_t io_mask, dyno_ctrl_source_t src)
+{
+    uint8_t status = (uint8_t)(io_mask & (DYNO_IO_MAIN_POWER_BIT | DYNO_IO_FAN_BIT));
+    if (src == CTRL_SRC_RS485) {
+        status |= DYNO_IO_CTRL_SRC_BIT;
+    }
+    return status;
+}
 
 /**
-  * @brief  初始化测功机全局数据中心
+  * @brief  初始化测功机全局数据池
   */
 void app_dyno_global_init(void)
 {
-    if (g_dyno_mutex == NULL) {
-        g_dyno_mutex = xSemaphoreCreateMutex();
+    uint32_t now_ms = get_now_ms();
+
+    taskENTER_CRITICAL();
+
+    memset(&g_snapshot, 0, sizeof(g_snapshot));
+    memset(&g_ctrl_ctx, 0, sizeof(g_ctrl_ctx));
+
+    g_ctrl_ctx.mode               = DYNO_MODE_IDLE;
+    g_ctrl_ctx.ctrl_source        = CTRL_SRC_ETH;
+    g_ctrl_ctx.target_value       = 0.0f;
+    g_ctrl_ctx.ramp_ms            = 200U;
+    g_ctrl_ctx.pout_min_speed_rpm = 300.0f;
+    g_ctrl_ctx.pin_target_torque  = 0.0f;
+    g_ctrl_ctx.fault_locked       = false;
+    g_ctrl_ctx.io_mask            = 0U;
+    g_ctrl_ctx.last_eth_hb_ms     = now_ms;
+    g_ctrl_ctx.last_rs485_hb_ms   = now_ms;
+    g_ctrl_ctx.mode_change_seq    = 0U;
+
+    /* 默认安全红线 */
+    g_ctrl_ctx.safety.max_torque_nm    = 100.0f;
+    g_ctrl_ctx.safety.max_speed_rpm    = 30000.0f;
+    g_ctrl_ctx.safety.max_current_a    = 30.0f;
+    g_ctrl_ctx.safety.max_temp_c       = 100.0f;
+    g_ctrl_ctx.safety.max_dac_limit    = 3.3f;
+    g_ctrl_ctx.safety.hb_timeout_ms    = 1500U;
+    g_ctrl_ctx.safety.rs485_timeout_ms = 2000U;
+
+    /* 默认 PID 参数: 恒扭矩 */
+    g_pid_cfgs[DYNO_PID_LOOP_TORQUE].kp = 0.08f;
+    g_pid_cfgs[DYNO_PID_LOOP_TORQUE].ki = 0.50f;
+    g_pid_cfgs[DYNO_PID_LOOP_TORQUE].kd = 0.001f;
+    g_pid_cfgs[DYNO_PID_LOOP_TORQUE].out_min = 0.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_TORQUE].out_max = 3.3f;
+    g_pid_cfgs[DYNO_PID_LOOP_TORQUE].max_dac_output = 3.3f;
+
+    /* 默认 PID 参数: 恒转速 (负反馈环由控制任务处理误差极性) */
+    g_pid_cfgs[DYNO_PID_LOOP_SPEED].kp = 0.001f;
+    g_pid_cfgs[DYNO_PID_LOOP_SPEED].ki = 0.005f;
+    g_pid_cfgs[DYNO_PID_LOOP_SPEED].kd = 0.0001f;
+    g_pid_cfgs[DYNO_PID_LOOP_SPEED].out_min = 0.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_SPEED].out_max = 3.3f;
+    g_pid_cfgs[DYNO_PID_LOOP_SPEED].max_dac_output = 3.3f;
+
+    /* 默认 PID 参数: 恒输入功率 10Hz 外环 (输出为目标扭矩 N.m) */
+    g_pid_cfgs[DYNO_PID_LOOP_PIN_OUTER].kp = 0.005f;
+    g_pid_cfgs[DYNO_PID_LOOP_PIN_OUTER].ki = 0.02f;
+    g_pid_cfgs[DYNO_PID_LOOP_PIN_OUTER].kd = 0.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_PIN_OUTER].out_min = 0.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_PIN_OUTER].out_max = 50.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_PIN_OUTER].max_dac_output = 50.0f;
+
+    /* 默认 PID 参数: 恒输出功率 160Hz 环 */
+    g_pid_cfgs[DYNO_PID_LOOP_POUT].kp = 0.002f;
+    g_pid_cfgs[DYNO_PID_LOOP_POUT].ki = 0.01f;
+    g_pid_cfgs[DYNO_PID_LOOP_POUT].kd = 0.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_POUT].out_min = 0.0f;
+    g_pid_cfgs[DYNO_PID_LOOP_POUT].out_max = 3.3f;
+    g_pid_cfgs[DYNO_PID_LOOP_POUT].max_dac_output = 3.3f;
+
+    g_snapshot.timestamp_ms = now_ms;
+    g_snapshot.work_mode    = (uint8_t)DYNO_MODE_IDLE;
+    g_snapshot.elec_type    = (uint8_t)ELEC_TYPE_OFFLINE;
+    g_snapshot.io_status    = build_io_status_byte(g_ctrl_ctx.io_mask, g_ctrl_ctx.ctrl_source);
+
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_get_snapshot(dyno_telemetry_snapshot_t *out_snap)
+{
+    uint32_t now_ms;
+    if (out_snap == NULL) {
+        return;
     }
 
-    if (g_dyno_mutex != NULL) {
-        if (xSemaphoreTake(g_dyno_mutex, portMAX_DELAY) == pdTRUE) {
-            memset(&g_dyno_status, 0, sizeof(g_dyno_status));
-            g_dyno_status.mode          = DYNO_MODE_IDLE;
-            g_dyno_status.target_value  = 0.0f;
-            g_dyno_status.max_dac_limit = 3.3f;
-            g_dyno_status.alarm_flags   = 0;
+    now_ms = get_now_ms();
+    taskENTER_CRITICAL();
+    g_snapshot.timestamp_ms = now_ms;
+    memcpy(out_snap, &g_snapshot, sizeof(dyno_telemetry_snapshot_t));
+    taskEXIT_CRITICAL();
+}
 
-            /* 恒扭矩 PID 参数默认值 */
-            g_torque_pid_cfg.kp = 0.5f;
-            g_torque_pid_cfg.ki = 0.05f;
-            g_torque_pid_cfg.kd = 0.01f;
-            g_torque_pid_cfg.max_dac_output = 3.3f;
+void app_dyno_get_ctrl_ctx(dyno_ctrl_ctx_t *out_ctx)
+{
+    if (out_ctx == NULL) {
+        return;
+    }
 
-            /* 恒功率 PID 参数默认值 */
-            g_power_pid_cfg.kp = 0.2f;
-            g_power_pid_cfg.ki = 0.02f;
-            g_power_pid_cfg.kd = 0.005f;
-            g_power_pid_cfg.max_dac_output = 3.3f;
+    taskENTER_CRITICAL();
+    memcpy(out_ctx, &g_ctrl_ctx, sizeof(dyno_ctrl_ctx_t));
+    taskEXIT_CRITICAL();
+}
 
-            xSemaphoreGive(g_dyno_mutex);
+bool app_dyno_is_fault_locked(void)
+{
+    bool locked;
+    taskENTER_CRITICAL();
+    locked = g_ctrl_ctx.fault_locked;
+    taskEXIT_CRITICAL();
+    return locked;
+}
+
+bool app_dyno_is_active_mode(void)
+{
+    bool active;
+    taskENTER_CRITICAL();
+    active = (g_ctrl_ctx.mode != DYNO_MODE_IDLE);
+    taskEXIT_CRITICAL();
+    return active;
+}
+
+bool app_dyno_set_control(dyno_ctrl_source_t src, dyno_mode_t mode, float target_value, uint16_t ramp_ms, float min_speed_rpm)
+{
+    bool ok = false;
+
+    if (mode > DYNO_MODE_CONST_POUT) {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    if (g_ctrl_ctx.ctrl_source == src) {
+        if (!g_ctrl_ctx.fault_locked || mode == DYNO_MODE_IDLE) {
+            if (g_ctrl_ctx.mode != mode) {
+                g_ctrl_ctx.mode_change_seq++;
+            }
+            g_ctrl_ctx.mode         = mode;
+            g_ctrl_ctx.target_value = (mode == DYNO_MODE_IDLE) ? 0.0f : target_value;
+            g_ctrl_ctx.ramp_ms      = ramp_ms;
+            if (mode == DYNO_MODE_CONST_POUT && min_speed_rpm > 0.0f) {
+                g_ctrl_ctx.pout_min_speed_rpm = min_speed_rpm;
+            }
+            if (mode == DYNO_MODE_IDLE) {
+                g_ctrl_ctx.pin_target_torque = 0.0f;
+            }
+            g_snapshot.work_mode = (uint8_t)mode;
+            ok = true;
         }
     }
+    taskEXIT_CRITICAL();
+
+    return ok;
 }
 
-/**
-  * @brief  获取当前工作模式
-  */
-dyno_mode_t app_dyno_get_mode(void)
+bool app_dyno_set_io(dyno_ctrl_source_t src, uint8_t io_mask)
 {
-    dyno_mode_t mode = DYNO_MODE_IDLE;
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        mode = g_dyno_status.mode;
-        xSemaphoreGive(g_dyno_mutex);
-    }
-    return mode;
-}
+    bool ok = false;
 
-/**
-  * @brief  设置工作模式与目标设定值
-  */
-void app_dyno_set_mode(dyno_mode_t mode, float target_value)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (g_dyno_status.mode == DYNO_MODE_ESTOP && mode != DYNO_MODE_IDLE) {
-            xSemaphoreGive(g_dyno_mutex);
-            return;
-        }
-
-        g_dyno_status.mode = mode;
-        g_dyno_status.target_value = target_value;
-
-        if (mode == DYNO_MODE_IDLE || mode == DYNO_MODE_ESTOP) {
-            g_dyno_status.target_value = 0.0f;
-        }
-
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  触发紧急停止 (E-Stop)
-  */
-void app_dyno_emergency_stop(void)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        g_dyno_status.mode = DYNO_MODE_ESTOP;
-        g_dyno_status.target_value = 0.0f;
-        g_dyno_status.alarm_flags |= DYNO_ALARM_ESTOP;
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  获取全局系统状态快照
-  */
-void app_dyno_get_status(dyno_system_status_t *out_status)
-{
-    if (out_status == NULL) return;
-
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        g_dyno_status.timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
-        memcpy(out_status, &g_dyno_status, sizeof(dyno_system_status_t));
-        xSemaphoreGive(g_dyno_mutex);
-    } else {
-        taskENTER_CRITICAL();
-        g_dyno_status.timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
-        memcpy(out_status, &g_dyno_status, sizeof(dyno_system_status_t));
-        taskEXIT_CRITICAL();
-    }
-}
-
-/**
-  * @brief  更新传感器采样数据
-  */
-void app_dyno_update_telemetry(float torque_nm, float speed_rpm, float elec_v, float elec_i, float elec_p, float pf)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        g_dyno_status.torque_nm    = torque_nm;
-        g_dyno_status.speed_rpm    = speed_rpm;
-        
-        if (speed_rpm > 0.1f || speed_rpm < -0.1f) {
-            g_dyno_status.mech_power_w = (torque_nm * speed_rpm) / 9.549297f;
+    taskENTER_CRITICAL();
+    if (g_ctrl_ctx.ctrl_source == src) {
+        /* 故障锁存期间禁止开启工具主电源 (Bit0) */
+        if (g_ctrl_ctx.fault_locked && (io_mask & DYNO_IO_MAIN_POWER_BIT)) {
+            ok = false;
         } else {
-            g_dyno_status.mech_power_w = 0.0f;
+            g_ctrl_ctx.io_mask = (uint8_t)(io_mask & (DYNO_IO_MAIN_POWER_BIT | DYNO_IO_FAN_BIT));
+            g_snapshot.io_status = build_io_status_byte(g_ctrl_ctx.io_mask, g_ctrl_ctx.ctrl_source);
+            ok = true;
         }
-
-        g_dyno_status.elec_voltage = elec_v;
-        g_dyno_status.elec_current = elec_i;
-        g_dyno_status.elec_power   = elec_p;
-        g_dyno_status.power_factor = pf;
-
-        if (elec_p > 1.0f && g_dyno_status.mech_power_w > 0.0f) {
-            g_dyno_status.efficiency = (g_dyno_status.mech_power_w / elec_p) * 100.0f;
-            if (g_dyno_status.efficiency > 100.0f) g_dyno_status.efficiency = 100.0f;
-        } else {
-            g_dyno_status.efficiency = 0.0f;
-        }
-
-        xSemaphoreGive(g_dyno_mutex);
     }
+    taskEXIT_CRITICAL();
+
+    return ok;
 }
 
-/**
-  * @brief  更新 CS1237 扭矩测量数据
-  */
-void app_dyno_update_torque(float torque_nm)
+bool app_dyno_set_pid_config(uint8_t loop_type, float kp, float ki, float kd, float out_min, float out_max)
 {
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        g_dyno_status.torque_nm = torque_nm;
-
-        if (g_dyno_status.speed_rpm > 0.1f || g_dyno_status.speed_rpm < -0.1f) {
-            g_dyno_status.mech_power_w = (torque_nm * g_dyno_status.speed_rpm) / 9.549297f;
-        } else {
-            g_dyno_status.mech_power_w = 0.0f;
-        }
-
-        if (g_dyno_status.elec_power > 1.0f && g_dyno_status.mech_power_w > 0.0f) {
-            g_dyno_status.efficiency = (g_dyno_status.mech_power_w / g_dyno_status.elec_power) * 100.0f;
-            if (g_dyno_status.efficiency > 100.0f) g_dyno_status.efficiency = 100.0f;
-        } else {
-            g_dyno_status.efficiency = 0.0f;
-        }
-
-        xSemaphoreGive(g_dyno_mutex);
+    if (loop_type >= DYNO_PID_LOOP_COUNT) {
+        return false;
     }
+
+    taskENTER_CRITICAL();
+    g_pid_cfgs[loop_type].kp      = kp;
+    g_pid_cfgs[loop_type].ki      = ki;
+    g_pid_cfgs[loop_type].kd      = kd;
+    g_pid_cfgs[loop_type].out_min = out_min;
+    g_pid_cfgs[loop_type].out_max = out_max;
+    g_pid_cfgs[loop_type].max_dac_output = out_max;
+    taskEXIT_CRITICAL();
+
+    return true;
 }
 
-/**
-  * @brief  更新转速测量数据
-  */
-void app_dyno_update_speed(float speed_rpm)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        g_dyno_status.speed_rpm = speed_rpm;
-
-        if (speed_rpm > 0.1f || speed_rpm < -0.1f) {
-            g_dyno_status.mech_power_w = (g_dyno_status.torque_nm * speed_rpm) / 9.549297f;
-        } else {
-            g_dyno_status.mech_power_w = 0.0f;
-        }
-
-        if (g_dyno_status.elec_power > 1.0f && g_dyno_status.mech_power_w > 0.0f) {
-            g_dyno_status.efficiency = (g_dyno_status.mech_power_w / g_dyno_status.elec_power) * 100.0f;
-            if (g_dyno_status.efficiency > 100.0f) g_dyno_status.efficiency = 100.0f;
-        } else {
-            g_dyno_status.efficiency = 0.0f;
-        }
-
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  更新 CS1238 直流测量数据 (CH1=电压, CH2=电流)
-  */
-void app_dyno_update_dc(float dc_voltage_v, float dc_current_a)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        g_dyno_status.dc_voltage = dc_voltage_v;
-        g_dyno_status.dc_current = dc_current_a;
-        g_dyno_status.dc_power   = dc_voltage_v * dc_current_a;
-
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  更新 HLW8112 交流电力参量
-  */
-void app_dyno_update_hlw8112(float elec_v, float elec_i, float elec_p, float pf)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        g_dyno_status.elec_voltage = elec_v;
-        g_dyno_status.elec_current = elec_i;
-        g_dyno_status.elec_power   = elec_p;
-        g_dyno_status.power_factor = pf;
-
-        if (elec_p > 1.0f && g_dyno_status.mech_power_w > 0.0f) {
-            g_dyno_status.efficiency = (g_dyno_status.mech_power_w / elec_p) * 100.0f;
-            if (g_dyno_status.efficiency > 100.0f) g_dyno_status.efficiency = 100.0f;
-        } else {
-            g_dyno_status.efficiency = 0.0f;
-        }
-
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  更新实际 DAC 输出电压记录
-  */
-void app_dyno_update_dac_voltage(float dac_v)
-{
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-        g_dyno_status.dac_voltage = dac_v;
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  设置 PID 参数 (预留)
-  */
-void app_dyno_set_pid_config(uint8_t loop_type, float kp, float ki, float kd, float max_dac)
-{
-    dyno_pid_config_t *target;
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        target = (loop_type == 0) ? &g_torque_pid_cfg : &g_power_pid_cfg;
-        target->kp = kp;
-        target->ki = ki;
-        target->kd = kd;
-        if (max_dac > 0.0f) {
-            target->max_dac_output = max_dac;
-        }
-        xSemaphoreGive(g_dyno_mutex);
-    }
-}
-
-/**
-  * @brief  获取 PID 参数 (预留)
-  */
 void app_dyno_get_pid_config(uint8_t loop_type, dyno_pid_config_t *out_pid)
 {
-    dyno_pid_config_t *src;
-    if (out_pid == NULL) return;
-
-    if (g_dyno_mutex != NULL && xSemaphoreTake(g_dyno_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        src = (loop_type == 0) ? &g_torque_pid_cfg : &g_power_pid_cfg;
-        memcpy(out_pid, src, sizeof(dyno_pid_config_t));
-        xSemaphoreGive(g_dyno_mutex);
+    uint8_t idx;
+    if (out_pid == NULL) {
+        return;
     }
+
+    idx = (loop_type < DYNO_PID_LOOP_COUNT) ? loop_type : 0U;
+    taskENTER_CRITICAL();
+    memcpy(out_pid, &g_pid_cfgs[idx], sizeof(dyno_pid_config_t));
+    taskEXIT_CRITICAL();
+}
+
+bool app_dyno_set_safety(const dyno_safety_cfg_t *cfg)
+{
+    if (cfg == NULL) {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    if (cfg->max_torque_nm > 0.0f) {
+        g_ctrl_ctx.safety.max_torque_nm = cfg->max_torque_nm;
+    }
+    if (cfg->max_speed_rpm > 0.0f) {
+        g_ctrl_ctx.safety.max_speed_rpm = cfg->max_speed_rpm;
+    }
+    if (cfg->max_current_a > 0.0f) {
+        g_ctrl_ctx.safety.max_current_a = cfg->max_current_a;
+    }
+    if (cfg->max_temp_c > 0.0f) {
+        g_ctrl_ctx.safety.max_temp_c = cfg->max_temp_c;
+    }
+    if (cfg->max_dac_limit > 0.0f && cfg->max_dac_limit <= 3.3f) {
+        g_ctrl_ctx.safety.max_dac_limit = cfg->max_dac_limit;
+    }
+    if (cfg->hb_timeout_ms >= 200U) {
+        g_ctrl_ctx.safety.hb_timeout_ms = cfg->hb_timeout_ms;
+    }
+    if (cfg->rs485_timeout_ms >= 500U) {
+        g_ctrl_ctx.safety.rs485_timeout_ms = cfg->rs485_timeout_ms;
+    }
+    taskEXIT_CRITICAL();
+
+    return true;
+}
+
+void app_dyno_get_safety(dyno_safety_cfg_t *out_cfg)
+{
+    if (out_cfg == NULL) {
+        return;
+    }
+
+    taskENTER_CRITICAL();
+    memcpy(out_cfg, &g_ctrl_ctx.safety, sizeof(dyno_safety_cfg_t));
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_refresh_eth_hb(void)
+{
+    uint32_t now_ms = get_now_ms();
+    taskENTER_CRITICAL();
+    g_ctrl_ctx.last_eth_hb_ms = now_ms;
+    g_snapshot.alarm_flags &= (uint8_t)(~DYNO_ALARM_HB_TIMEOUT);
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_refresh_rs485_hb(void)
+{
+    uint32_t now_ms = get_now_ms();
+    taskENTER_CRITICAL();
+    g_ctrl_ctx.last_rs485_hb_ms = now_ms;
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_trigger_fault_latch(uint8_t alarm_bit)
+{
+    taskENTER_CRITICAL();
+    g_ctrl_ctx.fault_locked       = true;
+    g_ctrl_ctx.mode               = DYNO_MODE_IDLE;
+    g_ctrl_ctx.target_value       = 0.0f;
+    g_ctrl_ctx.pin_target_torque  = 0.0f;
+    g_ctrl_ctx.mode_change_seq++;
+    /* 立即切断工具主电源, 保持散热风扇开启防止制动器积热 */
+    g_ctrl_ctx.io_mask &= (uint8_t)(~DYNO_IO_MAIN_POWER_BIT);
+    g_ctrl_ctx.io_mask |= DYNO_IO_FAN_BIT;
+
+    g_snapshot.work_mode    = (uint8_t)DYNO_MODE_IDLE;
+    g_snapshot.dac_voltage  = 0.0f;
+    g_snapshot.alarm_flags |= alarm_bit;
+    g_snapshot.io_status    = build_io_status_byte(g_ctrl_ctx.io_mask, g_ctrl_ctx.ctrl_source);
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_clear_fault_latch(void)
+{
+    uint32_t now_ms = get_now_ms();
+    taskENTER_CRITICAL();
+    g_ctrl_ctx.fault_locked     = false;
+    g_ctrl_ctx.last_eth_hb_ms   = now_ms;
+    g_ctrl_ctx.last_rs485_hb_ms = now_ms;
+    g_snapshot.alarm_flags      = 0U;
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_emergency_stop(void)
+{
+    app_dyno_trigger_fault_latch(DYNO_ALARM_ESTOP);
+}
+
+void app_dyno_set_alarm_bit(uint8_t alarm_bit, bool set)
+{
+    taskENTER_CRITICAL();
+    if (set) {
+        g_snapshot.alarm_flags |= alarm_bit;
+    } else {
+        g_snapshot.alarm_flags &= (uint8_t)(~alarm_bit);
+    }
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_update_mech(float torque_nm, float speed_rpm, float mech_power_w, float dac_voltage)
+{
+    taskENTER_CRITICAL();
+    g_snapshot.torque_nm    = torque_nm;
+    g_snapshot.speed_rpm    = speed_rpm;
+    g_snapshot.mech_power_w = mech_power_w;
+    g_snapshot.dac_voltage  = dac_voltage;
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_update_elec(uint8_t elec_type, float v, float i, float p, float pf, float freq, float eff)
+{
+    taskENTER_CRITICAL();
+    g_snapshot.elec_type      = elec_type;
+    g_snapshot.elec_voltage   = v;
+    g_snapshot.elec_current   = i;
+    g_snapshot.elec_power     = p;
+    g_snapshot.power_factor   = pf;
+    g_snapshot.elec_frequency = freq;
+    g_snapshot.efficiency     = eff;
+    if (elec_type == (uint8_t)ELEC_TYPE_OFFLINE) {
+        g_snapshot.alarm_flags |= DYNO_ALARM_ELEC_OFFLINE;
+    } else {
+        g_snapshot.alarm_flags &= (uint8_t)(~DYNO_ALARM_ELEC_OFFLINE);
+    }
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_set_pin_target_torque(float torque_nm)
+{
+    taskENTER_CRITICAL();
+    g_ctrl_ctx.pin_target_torque = torque_nm;
+    taskEXIT_CRITICAL();
+}
+
+float app_dyno_get_pin_target_torque(void)
+{
+    float val;
+    taskENTER_CRITICAL();
+    val = g_ctrl_ctx.pin_target_torque;
+    taskEXIT_CRITICAL();
+    return val;
+}
+
+/* ==================== 兼容旧版 API ==================== */
+
+dyno_mode_t app_dyno_get_mode(void)
+{
+    dyno_mode_t m;
+    taskENTER_CRITICAL();
+    m = g_ctrl_ctx.mode;
+    taskEXIT_CRITICAL();
+    return m;
+}
+
+void app_dyno_set_mode(dyno_mode_t mode, float target_value)
+{
+    if (mode == DYNO_MODE_ESTOP) {
+        app_dyno_emergency_stop();
+        return;
+    }
+    (void)app_dyno_set_control(CTRL_SRC_ETH, mode, target_value, 200U, 0.0f);
+}
+
+void app_dyno_get_status(dyno_system_status_t *out_status)
+{
+    dyno_telemetry_snapshot_t snap;
+    dyno_ctrl_ctx_t ctx;
+
+    if (out_status == NULL) {
+        return;
+    }
+
+    app_dyno_get_snapshot(&snap);
+    app_dyno_get_ctrl_ctx(&ctx);
+
+    memset(out_status, 0, sizeof(dyno_system_status_t));
+    out_status->mode          = ctx.mode;
+    out_status->target_value  = ctx.target_value;
+    out_status->torque_nm     = snap.torque_nm;
+    out_status->speed_rpm     = snap.speed_rpm;
+    out_status->mech_power_w  = snap.mech_power_w;
+    out_status->dac_voltage   = snap.dac_voltage;
+    out_status->elec_voltage  = snap.elec_voltage;
+    out_status->elec_current  = snap.elec_current;
+    out_status->elec_power    = snap.elec_power;
+    out_status->power_factor  = snap.power_factor;
+    out_status->efficiency    = snap.efficiency;
+    out_status->max_dac_limit = ctx.safety.max_dac_limit;
+    out_status->alarm_flags   = (uint16_t)snap.alarm_flags;
+    out_status->timestamp_ms  = snap.timestamp_ms;
+}
+
+void app_dyno_update_torque(float torque_nm)
+{
+    float mech_p;
+    taskENTER_CRITICAL();
+    g_snapshot.torque_nm = torque_nm;
+    if (g_snapshot.speed_rpm > 0.1f || g_snapshot.speed_rpm < -0.1f) {
+        mech_p = (torque_nm * g_snapshot.speed_rpm) / 9.549297f;
+    } else {
+        mech_p = 0.0f;
+    }
+    g_snapshot.mech_power_w = mech_p;
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_update_speed(float speed_rpm)
+{
+    float mech_p;
+    taskENTER_CRITICAL();
+    g_snapshot.speed_rpm = speed_rpm;
+    if (speed_rpm > 0.1f || speed_rpm < -0.1f) {
+        mech_p = (g_snapshot.torque_nm * speed_rpm) / 9.549297f;
+    } else {
+        mech_p = 0.0f;
+    }
+    g_snapshot.mech_power_w = mech_p;
+    taskEXIT_CRITICAL();
+}
+
+void app_dyno_update_dc(float dc_voltage_v, float dc_current_a)
+{
+    (void)dc_voltage_v;
+    (void)dc_current_a;
+}
+
+void app_dyno_update_hlw8112(float elec_v, float elec_i, float elec_p, float pf)
+{
+    app_dyno_update_elec((uint8_t)ELEC_TYPE_AC, elec_v, elec_i, elec_p, pf, 50.0f, 0.0f);
+}
+
+void app_dyno_update_telemetry(float torque_nm, float speed_rpm, float elec_v, float elec_i, float elec_p, float pf)
+{
+    float mech_p = (speed_rpm > 0.1f || speed_rpm < -0.1f) ? ((torque_nm * speed_rpm) / 9.549297f) : 0.0f;
+    float eff = (elec_p > 1.0f && mech_p > 0.0f) ? ((mech_p / elec_p) * 100.0f) : 0.0f;
+    if (eff > 100.0f) {
+        eff = 100.0f;
+    }
+    app_dyno_update_mech(torque_nm, speed_rpm, mech_p, g_snapshot.dac_voltage);
+    app_dyno_update_elec((uint8_t)ELEC_TYPE_AC, elec_v, elec_i, elec_p, pf, 50.0f, eff);
+}
+
+void app_dyno_update_dac_voltage(float dac_v)
+{
+    taskENTER_CRITICAL();
+    g_snapshot.dac_voltage = dac_v;
+    taskEXIT_CRITICAL();
 }

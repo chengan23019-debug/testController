@@ -5,6 +5,8 @@
 */
 
 #include "bsp_jsy_mk1031.h"
+#include "app_dyno_global.h"
+#include "app_dyno_control.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -20,6 +22,8 @@ static volatile uint16_t sg_rx_len = 0;
 
 static jsy_mk1031_data_t sg_jsy_data;
 static uint8_t           sg_consecutive_timeouts = 0;
+static uint32_t          sg_active_baud = JSY_MK1031_DEFAULT_BAUD;
+static dyno_pid_state_t  sg_pin_outer_pid;
 
 /* 
  * ============================================================================
@@ -49,7 +53,7 @@ uint16_t jsy_mk1031_calc_crc16(const uint8_t *data, uint16_t length)
  * 硬件初始化: USART1 (PD5:TX, PD6:RX, AF7)
  * ============================================================================
  */
-void bsp_jsy_mk1031_init(uint32_t baudrate)
+static void jsy_uart_hw_init(uint32_t baudrate)
 {
     /* 1. 使能 GPIOD 与 USART1 时钟 */
     rcu_periph_clock_enable(JSY_MK1031_GPIO_CLK);
@@ -78,11 +82,18 @@ void bsp_jsy_mk1031_init(uint32_t baudrate)
 
     /* 5. 使能 USART1 */
     usart_enable(JSY_MK1031_USART);
+}
+
+void bsp_jsy_mk1031_init(uint32_t baudrate)
+{
+    sg_active_baud = (baudrate > 0U) ? baudrate : JSY_MK1031_DEFAULT_BAUD;
+    jsy_uart_hw_init(sg_active_baud);
 
     /* 6. 初始化测量缓存 */
     memset(&sg_jsy_data, 0, sizeof(sg_jsy_data));
     sg_jsy_data.is_online = false;
     sg_consecutive_timeouts = 0;
+    dyno_pid_reset(&sg_pin_outer_pid);
 }
 
 /* 
@@ -122,8 +133,10 @@ static void jsy_usart_send_bytes(const uint8_t *data, uint16_t len)
  */
 void jsy_mk1031_uart_isr(void)
 {
-    /* 1. 溢出错误 (ORERR) 保护清理 */
-    if (RESET != usart_flag_get(JSY_MK1031_USART, USART_FLAG_ORERR)) {
+    /* 1. 溢出/帧错误 (ORERR / FERR) 保护清理 */
+    if (RESET != usart_flag_get(JSY_MK1031_USART, USART_FLAG_ORERR) ||
+        RESET != usart_flag_get(JSY_MK1031_USART, USART_FLAG_FERR) ||
+        RESET != usart_flag_get(JSY_MK1031_USART, USART_FLAG_NERR)) {
         (void)USART_STAT0(JSY_MK1031_USART);
         (void)USART_DATA(JSY_MK1031_USART);
     }
@@ -194,8 +207,8 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
         if (sg_rx_len > 0) {
             if (sg_rx_len == last_len) {
                 silence_ticks++;
-                /* 静默超过 10ms 且至少收到了 5 字节，认为报文发送完毕 */
-                if (silence_ticks >= 10 && sg_rx_len >= 5) {
+                /* 静默超过 4ms (19200bps) 且至少收到了 5 字节，认为报文发送完毕 */
+                if (silence_ticks >= JSY_MK1031_SILENCE_MS && sg_rx_len >= 5) {
                     break;
                 }
             } else {
@@ -209,15 +222,23 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
         }
     }
 
-    /* 5. 超时处理 */
+    /* 5. 超时处理与 UART EMI 自愈 */
     if (sg_rx_len < 5) {
+        bool need_uart_reset = false;
         taskENTER_CRITICAL();
         sg_jsy_data.timeout_count++;
         sg_consecutive_timeouts++;
-        if (sg_consecutive_timeouts >= 3) {
+        if (sg_consecutive_timeouts >= 3U) {
             sg_jsy_data.is_online = false;
+            need_uart_reset = true;
+            sg_consecutive_timeouts = 0U;
         }
         taskEXIT_CRITICAL();
+
+        if (need_uart_reset) {
+            /* 连续 3 次超时: 复位 USART1 清除潜在 ORE/FE 硬件锁死标志 */
+            jsy_uart_hw_init(sg_active_baud);
+        }
         return false;
     }
 
@@ -294,57 +315,73 @@ void jsy_mk1031_get_data(jsy_mk1031_data_t *out_data)
 
 /* 
  * ============================================================================
- * FreeRTOS 异步后台采样轮询任务 (推荐以 10Hz/100ms 周期运行)
+ * Task_ElecSensor: 10Hz (100ms) 电参采集、效率计算与恒输入功率外环 PID
  * ============================================================================
  */
 void app_task_jsy_mk1031(void *pvParameters)
 {
     uint8_t slave_addr = JSY_MK1031_DEFAULT_ADDR;
-    uint32_t print_cnt = 0;
+    TickType_t last_wake_tick;
     jsy_mk1031_data_t cur_data;
-    bool poll_ret;
-    (void)pvParameters;
-    (void)poll_ret;
-    (void)print_cnt;
-    (void)cur_data;
+    dyno_telemetry_snapshot_t snap;
+    dyno_ctrl_ctx_t ctx;
+    dyno_pid_config_t pin_cfg;
+    uint32_t last_mode_seq = 0U;
+    uint8_t elec_type;
+    float eff;
+    float t_ref;
 
-    // printf("[JSY-1031] Task Started and Running!\r\n");
+    (void)pvParameters;
+
+    last_wake_tick = xTaskGetTickCount();
 
     for (;;) {
-        /* 单次轮询: 最大等待 120ms */
-        poll_ret = jsy_mk1031_poll_sync(slave_addr, 120);
+        /* 19200bps 下单帧收发约 25ms, 最大等待 50ms */
+        (void)jsy_mk1031_poll_sync(slave_addr, JSY_MK1031_POLL_TIMEOUT_MS);
+        jsy_mk1031_get_data(&cur_data);
 
-#if 0   /* 临时屏蔽 JSY-1031 周期打印日志 */
-        /* 首次立即打印，之后每 5 次循环 (约 1 秒) 打印一次 */
-        if (print_cnt == 0 || print_cnt >= 5U) {
-            print_cnt = 1U;
-            jsy_mk1031_get_data(&cur_data);
+        app_dyno_get_snapshot(&snap);
+        app_dyno_get_ctrl_ctx(&ctx);
 
-            if (cur_data.is_online) {
-                printf("[JSY-1031] ONLINE  | U: %.2f V | I: %.4f A | P: %.1f W | E: %.2f kWh | Freq: %.2f Hz | PF: %.3f (RxOK: %u)\r\n",
-                       cur_data.voltage,
-                       cur_data.current,
-                       cur_data.active_power,
-                       cur_data.active_energy,
-                       cur_data.frequency,
-                       cur_data.power_factor,
-                       cur_data.rx_success_count);
-            } else {
-                if (sg_rx_len > 0) {
-                    printf("[JSY-1031] RECV_ERR | Received %u bytes (CRC Err: %u) | First bytes: %02X %02X %02X\r\n",
-                           sg_rx_len, cur_data.crc_error_count, sg_rx_buf[0], sg_rx_buf[1], sg_rx_buf[2]);
-                } else {
-                    printf("[JSY-1031] OFFLINE  | Timeout: %u (No reply) -> Check PD5(TX), PD6(RX), 5V, GND\r\n",
-                           cur_data.timeout_count);
+        if (cur_data.is_online) {
+            elec_type = (cur_data.frequency > 1.0f) ? (uint8_t)ELEC_TYPE_AC : (uint8_t)ELEC_TYPE_DC;
+            if (cur_data.active_power > 1.0f && snap.mech_power_w > 0.0f) {
+                eff = (snap.mech_power_w / cur_data.active_power) * 100.0f;
+                if (eff > 100.0f) {
+                    eff = 100.0f;
                 }
+            } else {
+                eff = 0.0f;
             }
+            app_dyno_update_elec(elec_type,
+                                 cur_data.voltage,
+                                 cur_data.current,
+                                 cur_data.active_power,
+                                 cur_data.power_factor,
+                                 cur_data.frequency,
+                                 eff);
         } else {
-            print_cnt++;
+            app_dyno_update_elec((uint8_t)ELEC_TYPE_OFFLINE, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
         }
-#endif
 
-        /* 轮询间隔延时 100ms */
-        vTaskDelay(pdMS_TO_TICKS(100));
+        /* 恒输入功率 (MODE_CONST_PIN) 10Hz 串级外环 PID */
+        if (ctx.mode == DYNO_MODE_CONST_PIN && !ctx.fault_locked && cur_data.is_online) {
+            if (last_mode_seq != ctx.mode_change_seq) {
+                last_mode_seq = ctx.mode_change_seq;
+                dyno_pid_reset(&sg_pin_outer_pid);
+            }
+            app_dyno_get_pid_config(DYNO_PID_LOOP_PIN_OUTER, &pin_cfg);
+            t_ref = dyno_pid_compute(&sg_pin_outer_pid, &pin_cfg,
+                                     ctx.target_value - cur_data.active_power, 0.1f);
+            app_dyno_set_pin_target_torque(t_ref);
+        } else {
+            last_mode_seq = ctx.mode_change_seq;
+            dyno_pid_reset(&sg_pin_outer_pid);
+            app_dyno_set_pin_target_torque(0.0f);
+        }
+
+        /* 严格 10Hz (100ms) 周期 */
+        vTaskDelayUntil(&last_wake_tick, pdMS_TO_TICKS(100));
     }
 }
 

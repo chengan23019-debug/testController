@@ -194,7 +194,7 @@ icmp_input(struct pbuf *p, struct netif *inp)
 /* This part of code has been modified by ST's MCD Application Team */
 /* To use the Checksum Offload Engine for the putgoing ICMP packets,
    the ICMP checksum field should be set to 0, this is required only for Tx ICMP*/
-#ifdef CHECKSUM_BY_HARDWARE
+#if defined(CHECKSUM_BY_HARDWARE) && (CHECKSUM_BY_HARDWARE == 1)
     iecho->chksum = 0;
 #else	
 	/* adjust the checksum */

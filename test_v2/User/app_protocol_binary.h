@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    app_protocol_binary.h
-  * @brief   测功机以太网自定义高频二进制协议头文件 (ARMCC V5 兼容)
+  * @brief   测功机以太网高频二进制协议头文件 (对齐 code_artifact.md 第5章, ARMCC V5 兼容)
   ******************************************************************************
   */
 
@@ -17,82 +17,108 @@
 extern "C" {
 #endif
 
-#define PROTO_BIN_HEADER_HIGH   0x55
-#define PROTO_BIN_HEADER_LOW    0xAA
+/* 帧头 0x55AA (小端序字节流: 0xAA, 0x55) */
+#define PROTO_BIN_HEADER_BYTE0    0xAAU
+#define PROTO_BIN_HEADER_BYTE1    0x55U
+#define PROTO_BIN_FRAME_OVERHEAD  8U
+#define PROTO_BIN_FW_VERSION      0x0200U  /* V2.0 */
 
-/* 功能码 Command IDs */
-#define CMD_BIN_TELEMETRY_REPORT  0x01  /* 50Hz 高频测试数据主动上报 (MCU -> PC) */
-#define CMD_BIN_SET_MODE          0x10  /* 设置测试模式与目标加载值 (PC -> MCU) */
-#define CMD_BIN_ESTOP             0x11  /* 紧急停止 (PC -> MCU) */
-#define CMD_BIN_SET_PID           0x12  /* 设置/修改 PID 参数 (PC -> MCU) */
-#define CMD_BIN_CALIBRATE         0x13  /* 零点/增益标定指令 (PC -> MCU) */
-#define CMD_BIN_ACK_RESPONSE      0x80  /* 通用确认应答 (MCU -> PC) */
+/* 原子指令集 Command IDs (对齐 code_artifact.md 第5.2节) */
+#define CMD_HEARTBEAT             0x01U  /* PC -> MCU: 下行心跳 (0B, 不回ACK) */
+#define CMD_DATA_REPORT           0x02U  /* MCU -> PC: 实时遥测推流 (48B, 50Hz/2Hz) */
+#define CMD_REGISTER              0x03U  /* MCU -> PC: TCP 建连首帧注册 */
+#define CMD_SET_CONTROL           0x10U  /* PC -> MCU: 设置控制模式/目标/斜坡/失速下限 */
+#define CMD_SET_IO                0x11U  /* PC -> MCU: 按掩码控制继电器 I/O */
+#define CMD_SET_PID               0x12U  /* PC -> MCU: 动态下发指定环路 PID 参数 */
+#define CMD_SET_SAFETY            0x13U  /* PC -> MCU: 下发安全红线与心跳超时 */
+#define CMD_SYS_CTRL              0x14U  /* PC -> MCU: 1=软件急停, 2=清故障锁, 3=扭矩去皮 */
+#define CMD_ACK                   0x80U  /* MCU -> PC: 通用指令应答 */
+
+/* CMD_SYS_CTRL 动作枚举 */
+#define SYS_CTRL_ESTOP            1U
+#define SYS_CTRL_CLEAR_FAULT      2U
+#define SYS_CTRL_TARE_TORQUE      3U
+
+/* CMD_ACK 状态码 */
+#define PROTO_ACK_OK              0U
+#define PROTO_ACK_ERR_PARAM       1U
+#define PROTO_ACK_ERR_FAULT_LOCK  2U
+#define PROTO_ACK_ERR_CTRL_485    3U
+#define PROTO_ACK_ERR_UNKNOWN_CMD 4U
 
 #pragma pack(push, 1)
 
-/* 50Hz 上报帧 Payload 结构体 */
+/* 建连首帧注册载荷 (Cmd 0x03, 15 Bytes) */
 typedef struct {
-    uint32_t timestamp_ms;    /* 系统时间戳 (ms) */
-    uint8_t  work_mode;       /* 当前工作模式 */
-    uint8_t  alarm_flags;     /* 报警与状态标志位 */
+    uint8_t  station_id;
+    uint32_t mcu_uid[3];
+    uint16_t fw_version;
+} proto_register_payload_t;
 
-    /* 机械测量参量 (CS1237 扭矩 + 编码器转速) */
-    float    torque_nm;       /* 实际扭矩 (N.m, CS1237 测量) */
-    float    speed_rpm;       /* 实际转速 (RPM) */
-    float    mech_power_w;    /* 计算机械功率 (W) */
-
-    /* 当前控制输出 */
-    float    dac_voltage;     /* 当前 DAC 输出电压 (V) */
-
-    /* CS1238 直流测量参量 */
-    float    dc_voltage;      /* 直流电压 (V, CS1238 CH1) */
-    float    dc_current;      /* 直流电流 (A, CS1238 CH2) */
-
-    /* HLW8112 交流电参量 */
-    float    elec_voltage;    /* 交流电压 (V) */
-    float    elec_current;    /* 交流电流 (A) */
-    float    elec_power;      /* 交流电功率 (W) */
-    float    power_factor;    /* 功率因数 */
-    float    efficiency;      /* 效率 (%) */
-} proto_bin_telemetry_payload_t;
-
-/* 设置模式 Payload 结构体 (Cmd 0x10) */
+/* 控制指令载荷 (Cmd 0x10, 11 Bytes) */
 typedef struct {
-    uint8_t  target_mode;     /* 目标模式: 1-Manual, 2-Const Torque, 3-Const Power */
-    float    target_value;    /* 目标设定值 (DAC电压/扭矩/功率) */
-} proto_bin_set_mode_payload_t;
+    uint8_t  work_mode;
+    float    target_value;
+    uint16_t ramp_ms;
+    float    min_speed_rpm;
+} proto_set_control_payload_t;
 
-/* PID 参数设置 Payload 结构体 (Cmd 0x12) */
+/* I/O 控制载荷 (Cmd 0x11, 1 Byte) */
 typedef struct {
-    uint8_t  loop_type;       /* 0-恒扭矩, 1-恒功率 */
+    uint8_t  io_mask;
+} proto_set_io_payload_t;
+
+/* PID 参数下发载荷 (Cmd 0x12, 21 Bytes) */
+typedef struct {
+    uint8_t  loop_type;
     float    kp;
     float    ki;
     float    kd;
-    float    max_dac;
-} proto_bin_set_pid_payload_t;
+    float    out_min;
+    float    out_max;
+} proto_set_pid_payload_t;
 
-/* 应答帧 Payload 结构体 (Cmd 0x80) */
+/* 安全红线配置载荷 (Cmd 0x13, 22 Bytes) */
 typedef struct {
-    uint8_t  reply_cmd_id;    /* 被响应的功能码 */
-    uint8_t  status_code;     /* 0:成功, 1:模式非法, 2:超出范围, 3:校验错误 */
-} proto_bin_ack_payload_t;
+    float    max_torque_nm;
+    float    max_speed_rpm;
+    float    max_current_a;
+    float    max_temp_c;
+    float    max_dac_limit;
+    uint16_t hb_timeout_ms;
+} proto_set_safety_payload_t;
+
+/* 系统动作载荷 (Cmd 0x14, 1 Byte) */
+typedef struct {
+    uint8_t  action;
+} proto_sys_ctrl_payload_t;
+
+/* 通用应答载荷 (Cmd 0x80, 3 Bytes) */
+typedef struct {
+    uint8_t  reply_cmd_id;
+    uint8_t  reply_seq;
+    uint8_t  status_code;
+} proto_ack_payload_t;
 
 #pragma pack(pop)
 
-/* CRC16 计算工具函数 */
+/* CRC-16/Modbus 计算 */
 uint16_t proto_bin_calc_crc16(const uint8_t *buffer, uint32_t length);
 
-/* 组包与发送接口 */
-uint32_t proto_bin_pack_telemetry(uint8_t seq, const dyno_system_status_t *status, uint8_t *tx_buf, uint32_t max_len);
-uint32_t proto_bin_pack_ack(uint8_t seq, uint8_t reply_cmd, uint8_t status_code, uint8_t *tx_buf, uint32_t max_len);
+/* 组包接口 */
+uint32_t proto_bin_pack_frame(uint8_t cmd_id, uint8_t seq, const void *payload, uint16_t payload_len, uint8_t *tx_buf, uint32_t max_len);
+uint32_t proto_bin_pack_telemetry(uint8_t seq, const dyno_telemetry_snapshot_t *snap, uint8_t *tx_buf, uint32_t max_len);
+uint32_t proto_bin_pack_register(uint8_t seq, uint8_t *tx_buf, uint32_t max_len);
+uint32_t proto_bin_pack_ack(uint8_t seq, uint8_t reply_cmd, uint8_t reply_seq, uint8_t status_code, uint8_t *tx_buf, uint32_t max_len);
 
-/* 接收流解析接口 (状态机逐字节解包) */
+/* 接收流解析状态机 (小端序: 0xAA 0x55 LenL LenH Cmd Seq Payload CRC_L CRC_H) */
 typedef struct {
     uint8_t  state;
     uint8_t  cmd_id;
     uint8_t  seq;
     uint16_t rx_len;
     uint16_t rx_cnt;
+    uint16_t rx_crc;
     uint8_t  payload_buf[256];
 } proto_bin_parser_t;
 

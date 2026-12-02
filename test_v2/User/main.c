@@ -46,9 +46,12 @@
 #include "bsp_rs485_tc.h"
 #include "bsp_timer.h"
 #include "bsp_sdram.h"
+#include "bsp_io.h"
+#include "bsp_flash_cfg.h"
 #include "lwip_demo.h"
 #include "app_dyno_global.h"
 #include "app_dyno_control.h"
+#include "app_safety_monitor.h"
 #include "app_protocol_binary.h"
 #include "app_protocol_modbus.h"
 
@@ -56,69 +59,25 @@
 #include "task.h"
 
 /**
- * @brief  50Hz (20ms) 核心同步采集、数字滤波与遥测推流主任务
- */
-static void app_task_telemetry_50hz(void *pvParameters) __attribute__((unused));
-static void app_task_telemetry_50hz(void *pvParameters)
-{
-    float torque_nm = 0.0f;
-    float speed_rpm = 0.0f;
-    float dc_v = 0.0f;
-    float dc_i = 0.0f;
-    float ac_v = 0.0f;
-    float ac_i = 0.0f;
-    float ac_p = 0.0f;
-    float ac_pf = 0.0f;
-    hlw8112_data_t ac_data;
-    jsy_mk1031_data_t jsy_data;
-
-    (void)pvParameters;
-
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-
-        /* 1. 扭矩：提取 CS1237 640Hz 环形缓冲 20ms 均值并转换为物理扭矩 */
-        torque_nm = cs1237_get_filtered_torque_nm(DYN_TORQUE_COEFF);
-
-        /* 2. 直流电参：读取 CS1238 并执行一阶 IIR 低通滤波 (alpha = 0.35) */
-        cs1238_read_dc_filtered(&dc_v, &dc_i);
-
-        /* 3. 交流/交直流电参：优先提取 JSY-MK-1031 (TTL Modbus-RTU) 最新快照，离线回退到 HLW8112 */
-        hlw8112_read_data(&ac_data);
-        jsy_mk1031_get_data(&jsy_data);
-
-        ac_v  = jsy_data.is_online ? jsy_data.voltage : ac_data.voltage;
-        ac_i  = jsy_data.is_online ? jsy_data.current : ac_data.current_a;
-        ac_p  = jsy_data.is_online ? jsy_data.active_power : ac_data.active_power_a;
-        ac_pf = jsy_data.is_online ? jsy_data.power_factor : ac_data.power_factor;
-
-        /* 4. 转速：读取定时器 M/T 硬件捕获结果 (零附加相位延迟) */
-        speed_rpm = bsp_timer_get_speed_rpm();
-
-        /* 5. 组装全传感器同步快照，原子更新全局数据中心 */
-        app_dyno_update_telemetry(torque_nm, speed_rpm, ac_v, ac_i, ac_p, ac_pf);
-        app_dyno_update_dc(dc_v, dc_i);
-    }
-}
-
-/**
- * @brief  以太网协议栈维护与自适应调度任务 (高优先级确保网络与DHCP畅通)
+ * @brief  Task_Net: 以太网协议栈维护、接收解析与动态调频推流 (LwIP NO_SYS=1 方案 B)
  */
 static void app_task_network(void *pvParameters)
 {
     extern struct netif g_netif;
     uint32_t last_link_ticks = 0;
     uint32_t last_telemetry_ticks = 0;
+    uint32_t report_interval_ms;
     uint8_t link_status = 0;
 
     (void)pvParameters;
 
     for (;;) {
-        /* 1. 非阻塞 LwIP 网络报文收发、内部定时器与客户端自动重连轮询 */
+        /* 1. 非阻塞 LwIP 网络报文收发、内部定时器与客户端指数退避自动重连 */
         lwip_demo_poll();
 
-        /* 2. 50Hz (每 20ms) 遥测数据主动推流：在网络任务中统一调用，确保 LwIP 线程安全与零抖动 */
-        if ((sys_now() - last_telemetry_ticks) >= 20U) {
+        /* 2. 动态调频遥测推流: 运行态 50Hz (20ms) / 待机态 2Hz (500ms) */
+        report_interval_ms = app_dyno_is_active_mode() ? 20U : 500U;
+        if ((sys_now() - last_telemetry_ticks) >= report_interval_ms) {
             last_telemetry_ticks = sys_now();
             if (tcp_client_is_connected()) {
                 tcp_client_send_telemetry();
@@ -129,7 +88,7 @@ static void app_task_network(void *pvParameters)
         if ((sys_now() - last_link_ticks) >= 3000U) {
             last_link_ticks = sys_now();
             link_status = bsp_lan8702_get_link_status();
-            printf("[NetTask] Link: %s | TCP Client: %s | Local IP: %d.%d.%d.%d | Sent: %u pkts\r\n", 
+            printf("[NetTask] Link: %s | TCP Client: %s | Local IP: %d.%d.%d.%d | Sent: %u pkts\r\n",
                    link_status ? "UP" : "DOWN",
                    tcp_client_get_state_str(),
                    (uint8_t)(g_netif.ip_addr.addr),
@@ -141,10 +100,8 @@ static void app_task_network(void *pvParameters)
 
         /* 4. 自适应 FreeRTOS 任务调度 */
         if (tcp_client_is_burst_mode()) {
-            /* SDRAM 高速突发回放模式：最小延时以最大化吞吐带宽 */
             vTaskDelay(pdMS_TO_TICKS(1));
         } else {
-            /* 标准运行模式：2ms 周期轮询，保证 50Hz (20ms) 遥测推流准时触发并让渡 CPU */
             vTaskDelay(pdMS_TO_TICKS(2));
         }
     }
@@ -181,30 +138,30 @@ int main(void)
 
     printf("\r\n=== GD32F470 Dynamometer Control System Initializing ===\r\n");
 
+    /* 0. Load Flash Persistent Configuration & Initialize Safety I/O */
+    bsp_flash_cfg_init();
+    bsp_io_init();
+
     /* 1. Initialize On-Board W9825G6KH-6I SDRAM (32MB) via EXMC */
     bsp_sdram_init();
     bsp_sdram_test();
 
-    /* 2. Initialize CS1237 24-bit ADC (Torque, 640Hz + EXTI5) */
+    /* 2. Initialize CS1237 24-bit ADC (Torque, 640Hz + EXTI5 -> 160Hz Control) */
     cs1237_init();
-    // printf("CS1237 Torque ADC Initialized (CLK: PE6, DOUT: PE5, SPEED: 640Hz, EXTI5 Enabled, Reg: 0x%02X)\r\n",
-    //        (unsigned int)cs1237_get_init_reg());
 
-    /* 3. Initialize CS1238 Dual-Channel 24-bit ADC (DC V/I, 640Hz) */
+    /* 3. Initialize CS1238 Dual-Channel 24-bit ADC (保留驱动代码，当前分支暂不启用) */
     // cs1238_init();
     // printf("CS1238 DC ADC Initialized (CLK: PF8, DOUT: PF9, SPEED: 640Hz, Isolated Clock)\r\n");
 
-    /* 4. Initialize HLW8112 AC Metering Peripheral (Fast SPI 1us) */
+    /* 4. Initialize HLW8112 AC Metering Peripheral (保留驱动代码，当前分支暂不启用) */
     // hlw8112_init();
     // printf("HLW8112 AC Metering Initialized (CS: PB5, SCLK: PB6, SDI: PB7, SDO: PB8, EN: PB9)\r\n");
 
-    /* 4.1 Initialize JSY-MK-1031 AC/DC Metering Module (USART1: PD5-TX, PD6-RX, 9600 8-N-1) */
-    bsp_jsy_mk1031_init(9600);
-    // printf("JSY-MK-1031 Meter Initialized (USART1: PD5-TX, PD6-RX, 9600 8-N-1)\r\n");
+    /* 4.1 Initialize JSY-MK-1031 AC/DC Metering Module (USART1: PD5-TX, PD6-RX, 19200 8-N-1) */
+    bsp_jsy_mk1031_init(JSY_MK1031_DEFAULT_BAUD);
 
     /* 4.2 Initialize Shanhexing Thermocouple RS485 Module (USART5: PG14-TX, PG9-RX, 9600 8-N-1) */
     bsp_rs485_tc_init(RS485_TC_DEFAULT_BAUD);
-    // printf("RS485 Thermocouple Initialized (USART5: PG14-TX, PG9-RX, 9600 8-N-1)\r\n");
 
     /* 5. Initialize Speed Measurement Hardware Timer (TIMER1: PA15-IN1/CH0, PA3-IN2/CH3) */
     bsp_timer_init();
@@ -217,42 +174,33 @@ int main(void)
         printf("LAN8702 Ethernet Module Driver Initialization Failed!\r\n");
     }
 
-    /* 7. Initialize LwIP TCP Stack & Fast DHCP */
-    lwip_demo_init();
-
-    /* 8. Initialize Dynamometer Global Data Center */
+    /* 7. Initialize Dynamometer Global Data Center & LwIP TCP Stack */
     app_dyno_global_init();
-    printf("Dynamometer Global Data Center Initialized!\r\n");
+    lwip_demo_init();
+    printf("Dynamometer Global Data Center & LwIP Initialized (Station ID: %u)\r\n",
+           (unsigned int)bsp_io_get_station_id());
 
-    /* === 临时 DAC 50mA 输出测试方法 (0.05V -> 50mA) === */
-    bsp_dac_init();
-    bsp_dac_set_voltage(1, 0.2f);  /* 通道0 (PA4) 输出 50mV，恒流源输出 50mA */
-    printf("[TEST] DAC0 (PA4) set to 0.00V (approx 50mA constant current)\r\n");
+    /* 8. Enable Independent Watchdog (FWDGT ~2.0s) before starting tasks */
+    app_safety_fwdgt_init();
 
     printf("Creating FreeRTOS Application Tasks...\r\n");
 
-    /* Create Network Task (Priority 6, Stack 1024) */
-    xTaskCreate(app_task_network, "NetworkTask", 1024, NULL, 6, NULL);
+    /* Task_SafetyMonitor (Highest App Priority 6, 50Hz) */
+    xTaskCreate(app_task_safety_monitor, "SafetyTask", 512, NULL, 6, NULL);
 
-    /* 临时注释 50Hz 遥测任务，专心调试 JSY-MK-1031 串口驱动 */
-    // xTaskCreate(app_task_telemetry_50hz, "Tele50HzTask", 1024, NULL, 5, NULL);
+    /* Task_Control (Priority 5, 160Hz CS1237 DRDY Event-Driven) */
+    xTaskCreate(app_task_dyno_control, "ControlTask", 1024, NULL, 5, NULL);
 
-    /* Create JSY-MK-1031 Modbus Meter Background Polling Task (Priority 5, Stack 1024) */
-    jsy_mk1031_create_task(5);
+    /* Task_Net (Priority 4, LwIP NO_SYS=1 Raw API: RX + 50Hz/2Hz TX) */
+    xTaskCreate(app_task_network, "NetworkTask", 1024, NULL, 4, NULL);
 
-    /* Create Shanhexing Thermocouple RS485 Polling & Test Task (Priority 5, Stack 1024) */
-    rs485_tc_create_test_task(5);
+    /* Task_ElecSensor (Priority 3, 10Hz JSY-MK-1031 @ 19200bps + Pin Outer Loop) */
+    jsy_mk1031_create_task(3);
 
-    /* Create CS1237 Torque ADC Periodic Test Log Task (Priority 4, Stack 512) */
-    // cs1237_create_test_task(4);
+    /* Shanhexing Thermocouple RS485 Polling Task (Priority 3) */
+    rs485_tc_create_test_task(3);
 
-    /* Create Speed Frequency/RPM Periodic Test Log Task (Priority 4, Stack 512) */
-    bsp_timer_create_test_task(4);
-
-    /* 临时屏蔽测功机任务，防止它在空闲模式下把 DAC 刷新回 0V */
-    // xTaskCreate(app_task_dyno_control, "DynoCtrlTask", 1024, NULL, 5, NULL);
-
-    /* Create LED Heartbeat Task (Priority 2, Stack 256) */
+    /* LED Heartbeat Task (Priority 2, Stack 256) */
     xTaskCreate(app_task_led, "LEDTask", 256, NULL, 2, NULL);
 
     printf("Starting FreeRTOS Scheduler...\r\n");

@@ -1,103 +1,277 @@
 /**
   ******************************************************************************
   * @file    app_dyno_control.c
-  * @brief   测功机加载控制与状态机管理任务实现 (ARMCC V5 兼容)
+  * @brief   测功机 160Hz 数据驱动闭环控制任务实现 (ARMCC V5 兼容)
   ******************************************************************************
   */
 
 #include "app_dyno_control.h"
 #include "bsp_dac.h"
+#include "bsp_cs1237.h"
+#include "bsp_timer.h"
+#include "bsp_flash_cfg.h"
+#include "bsp_io.h"
 #include "FreeRTOS.h"
 #include "task.h"
 
-/**
-  * @brief  PID 算子桩接口 (预留)
-  */
-float dyno_pid_calc_stub(uint8_t loop_type, float target, float feedback, float dt)
+static dyno_pid_state_t sg_pid_torque;
+static dyno_pid_state_t sg_pid_speed;
+static dyno_pid_state_t sg_pid_pout;
+
+static uint32_t sg_last_mode_seq = 0U;
+static float    sg_last_target   = 0.0f;
+static float    sg_ramp_current  = 0.0f;
+static float    sg_ramp_step     = 0.0f;
+static uint32_t sg_ramp_rem_ticks = 0U;
+
+void dyno_pid_reset(dyno_pid_state_t *state)
 {
-    dyno_pid_config_t pid_cfg;
-    float dac_out = 0.0f;
-
-    (void)feedback;
-    (void)dt;
-
-    app_dyno_get_pid_config(loop_type, &pid_cfg);
-
-    if (loop_type == 0) {
-        dac_out = target * 0.1f; 
-    } else {
-        dac_out = target * 0.005f;
+    if (state == NULL) {
+        return;
     }
-
-    if (dac_out > pid_cfg.max_dac_output) {
-        dac_out = pid_cfg.max_dac_output;
-    }
-
-    return dac_out;
+    state->integral   = 0.0f;
+    state->prev_error = 0.0f;
+    state->first_run  = true;
 }
 
-/**
-  * @brief  初始化测功机控制模块
-  */
+float dyno_pid_compute(dyno_pid_state_t *state, const dyno_pid_config_t *cfg, float error, float dt)
+{
+    float p_term;
+    float i_term;
+    float d_term;
+    float output;
+    float new_integral;
+
+    if (state == NULL || cfg == NULL || dt <= 0.0f) {
+        return 0.0f;
+    }
+
+    p_term = cfg->kp * error;
+
+    if (state->first_run) {
+        d_term = 0.0f;
+        state->first_run = false;
+    } else {
+        d_term = cfg->kd * ((error - state->prev_error) / dt);
+    }
+    state->prev_error = error;
+
+    new_integral = state->integral + (error * dt);
+    i_term = cfg->ki * new_integral;
+
+    output = p_term + i_term + d_term;
+
+    /* 抗积分饱和限幅 */
+    if (output > cfg->out_max) {
+        output = cfg->out_max;
+        if (error < 0.0f) {
+            state->integral = new_integral;
+        }
+    } else if (output < cfg->out_min) {
+        output = cfg->out_min;
+        if (error > 0.0f) {
+            state->integral = new_integral;
+        }
+    } else {
+        state->integral = new_integral;
+    }
+
+    return output;
+}
+
+static void ramp_setup(float start_val, float target_val, uint16_t ramp_ms)
+{
+    uint32_t ticks;
+    if (ramp_ms == 0U) {
+        sg_ramp_current   = target_val;
+        sg_ramp_step      = 0.0f;
+        sg_ramp_rem_ticks = 0U;
+        return;
+    }
+
+    ticks = ((uint32_t)ramp_ms * (uint32_t)DYNO_CTRL_FREQ_HZ) / 1000U;
+    if (ticks == 0U) {
+        ticks = 1U;
+    }
+    sg_ramp_current   = start_val;
+    sg_ramp_step      = (target_val - start_val) / (float)ticks;
+    sg_ramp_rem_ticks = ticks;
+}
+
+static float ramp_advance(float target_val)
+{
+    if (sg_ramp_rem_ticks > 0U) {
+        sg_ramp_current += sg_ramp_step;
+        sg_ramp_rem_ticks--;
+        if (sg_ramp_rem_ticks == 0U) {
+            sg_ramp_current = target_val;
+        }
+    } else {
+        sg_ramp_current = target_val;
+    }
+    return sg_ramp_current;
+}
+
+float dyno_pid_calc_stub(uint8_t loop_type, float target, float feedback, float dt)
+{
+    dyno_pid_config_t cfg;
+    app_dyno_get_pid_config(loop_type, &cfg);
+    return dyno_pid_compute(&sg_pid_torque, &cfg, target - feedback, dt);
+}
+
 void app_dyno_control_init(void)
 {
     bsp_dac_init();
     bsp_dac_set_voltage(0, 0.0f);
-    app_dyno_update_dac_voltage(0.0f);
+    dyno_pid_reset(&sg_pid_torque);
+    dyno_pid_reset(&sg_pid_speed);
+    dyno_pid_reset(&sg_pid_pout);
+    app_dyno_update_mech(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 /**
-  * @brief  测功机状态机与加载控制任务 (100Hz / 10ms 周期)
+  * @brief  Task_Control: CS1237 DRDY 驱动 160Hz (6.25ms) 强实时闭环任务
+  *         严禁包含网络、串口或阻塞打印操作
   */
 void app_task_dyno_control(void *pvParameters)
 {
-    dyno_system_status_t status;
-    float target_dac;
+    dyno_ctrl_ctx_t ctx;
+    dyno_pid_config_t pid_cfg;
+    const dyno_persist_cfg_t *flash_cfg;
+    float torque_nm;
+    float speed_rpm;
+    float mech_power_w;
+    float dac_out;
+    float dac_hw;
+    float ramp_target;
+    float start_val;
 
     (void)pvParameters;
 
     app_dyno_control_init();
+    cs1237_register_ctrl_task((void *)xTaskGetCurrentTaskHandle());
 
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* 等待 CS1237 4点均值就绪通知 (6.25ms / 160Hz), 25ms 超时兜底 */
+        uint8_t wait_ms = 0U;
+        while (ulTaskNotifyTake(pdTRUE, 0) == 0U && wait_ms < 25U) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            wait_ms++;
+        }
 
-        target_dac = 0.0f;
-        app_dyno_get_status(&status);
+        flash_cfg = bsp_flash_cfg_get();
+        torque_nm = cs1237_get_160hz_torque_nm(flash_cfg->torque_zero_mv, flash_cfg->torque_gain);
+        speed_rpm = bsp_timer_get_speed_rpm();
 
-        /* 测功机状态机刷新 */
-        switch (status.mode) {
-            case DYNO_MODE_IDLE:
-                target_dac = 0.0f;
-                break;
+        if (speed_rpm > 0.1f || speed_rpm < -0.1f) {
+            mech_power_w = (torque_nm * speed_rpm) / 9.549297f;
+        } else {
+            mech_power_w = 0.0f;
+        }
 
-            case DYNO_MODE_MANUAL:
-                target_dac = status.target_value;
+        app_dyno_get_ctrl_ctx(&ctx);
+
+        /* 故障锁存或待机模式: 立即强制 DAC 归零 */
+        if (ctx.fault_locked || ctx.mode == DYNO_MODE_IDLE) {
+            if (sg_last_mode_seq != ctx.mode_change_seq) {
+                sg_last_mode_seq = ctx.mode_change_seq;
+                dyno_pid_reset(&sg_pid_torque);
+                dyno_pid_reset(&sg_pid_speed);
+                dyno_pid_reset(&sg_pid_pout);
+                sg_ramp_rem_ticks = 0U;
+                sg_ramp_current   = 0.0f;
+                sg_last_target    = 0.0f;
+            }
+            bsp_dac_set_voltage(0, 0.0f);
+            app_dyno_update_mech(torque_nm, speed_rpm, mech_power_w, 0.0f);
+            continue;
+        }
+
+        /* 模式切换检测: 无扰切换起点 + 清零历史积分 */
+        if (sg_last_mode_seq != ctx.mode_change_seq) {
+            sg_last_mode_seq = ctx.mode_change_seq;
+            dyno_pid_reset(&sg_pid_torque);
+            dyno_pid_reset(&sg_pid_speed);
+            dyno_pid_reset(&sg_pid_pout);
+
+            switch (ctx.mode) {
+                case DYNO_MODE_CONST_TORQUE: start_val = torque_nm;    break;
+                case DYNO_MODE_CONST_SPEED:  start_val = speed_rpm;    break;
+                case DYNO_MODE_CONST_POUT:   start_val = mech_power_w; break;
+                case DYNO_MODE_CONST_PIN:    start_val = torque_nm;    break;
+                case DYNO_MODE_OPEN_LOOP:
+                default:                     start_val = 0.0f;         break;
+            }
+            ramp_setup(start_val, ctx.target_value, ctx.ramp_ms);
+            sg_last_target = ctx.target_value;
+        } else if (ctx.target_value != sg_last_target && ctx.mode != DYNO_MODE_CONST_PIN) {
+            /* 同模式下目标值更新: 从当前斜坡值平滑过渡 */
+            ramp_setup(sg_ramp_current, ctx.target_value, ctx.ramp_ms);
+            sg_last_target = ctx.target_value;
+        }
+
+        dac_out = 0.0f;
+
+        switch (ctx.mode) {
+            case DYNO_MODE_OPEN_LOOP:
+                dac_out = ramp_advance(ctx.target_value);
                 break;
 
             case DYNO_MODE_CONST_TORQUE:
-                target_dac = dyno_pid_calc_stub(0, status.target_value, status.torque_nm, 0.01f);
+                ramp_target = ramp_advance(ctx.target_value);
+                app_dyno_get_pid_config(DYNO_PID_LOOP_TORQUE, &pid_cfg);
+                dac_out = dyno_pid_compute(&sg_pid_torque, &pid_cfg, ramp_target - torque_nm, DYNO_CTRL_DT_SEC);
                 break;
 
-            case DYNO_MODE_CONST_POWER:
-                target_dac = dyno_pid_calc_stub(1, status.target_value, status.mech_power_w, 0.01f);
+            case DYNO_MODE_CONST_SPEED:
+                /* 恒转速为负相关: 转速高于目标时增大制动电流 */
+                ramp_target = ramp_advance(ctx.target_value);
+                app_dyno_get_pid_config(DYNO_PID_LOOP_SPEED, &pid_cfg);
+                dac_out = dyno_pid_compute(&sg_pid_speed, &pid_cfg, speed_rpm - ramp_target, DYNO_CTRL_DT_SEC);
                 break;
 
-            case DYNO_MODE_ESTOP:
+            case DYNO_MODE_CONST_POUT:
+                /* 恒输出功率防堵转失速保护 */
+                if (ctx.pout_min_speed_rpm > 0.0f && speed_rpm < ctx.pout_min_speed_rpm) {
+                    app_dyno_trigger_fault_latch(DYNO_ALARM_STALL);
+                    bsp_io_set_relays(BSP_IO_RELAY_FAN);
+                    bsp_dac_set_voltage(0, 0.0f);
+                    app_dyno_update_mech(torque_nm, speed_rpm, mech_power_w, 0.0f);
+                    continue;
+                }
+                ramp_target = ramp_advance(ctx.target_value);
+                app_dyno_get_pid_config(DYNO_PID_LOOP_POUT, &pid_cfg);
+                dac_out = dyno_pid_compute(&sg_pid_pout, &pid_cfg, ramp_target - mech_power_w, DYNO_CTRL_DT_SEC);
+                break;
+
+            case DYNO_MODE_CONST_PIN:
+                /* 串级内环: 160Hz 恒扭矩环跟踪外环输出的 pin_target_torque */
+                app_dyno_get_pid_config(DYNO_PID_LOOP_TORQUE, &pid_cfg);
+                dac_out = dyno_pid_compute(&sg_pid_torque, &pid_cfg, ctx.pin_target_torque - torque_nm, DYNO_CTRL_DT_SEC);
+                break;
+
             default:
-                target_dac = 0.0f;
+                dac_out = 0.0f;
                 break;
         }
 
-        /* 限幅 */
-        if (target_dac < 0.0f) {
-            target_dac = 0.0f;
+        /* DAC 软件校准与硬件安全限幅 */
+        if (dac_out < 0.0f) {
+            dac_out = 0.0f;
         }
-        if (target_dac > status.max_dac_limit) {
-            target_dac = status.max_dac_limit;
+        if (dac_out > ctx.safety.max_dac_limit) {
+            dac_out = ctx.safety.max_dac_limit;
         }
 
-        /* 更新 DAC */
-        bsp_dac_set_voltage(0, target_dac);
-        app_dyno_update_dac_voltage(target_dac);
+        dac_hw = (dac_out * flash_cfg->dac_gain) + flash_cfg->dac_offset;
+        if (dac_hw < 0.0f) {
+            dac_hw = 0.0f;
+        }
+        if (dac_hw > ctx.safety.max_dac_limit) {
+            dac_hw = ctx.safety.max_dac_limit;
+        }
+
+        bsp_dac_set_voltage(0, dac_hw);
+        app_dyno_update_mech(torque_nm, speed_rpm, mech_power_w, dac_out);
     }
 }

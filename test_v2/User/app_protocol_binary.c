@@ -1,265 +1,301 @@
 /**
   ******************************************************************************
   * @file    app_protocol_binary.c
-  * @brief   测功机自定义二进制高频协议实现 (ARMCC V5 兼容)
+  * @brief   测功机以太网高频二进制协议实现 (小端序, ARMCC V5 兼容)
   ******************************************************************************
   */
 
 #include "app_protocol_binary.h"
+#include "bsp_io.h"
+#include "bsp_cs1237.h"
+#include "bsp_flash_cfg.h"
 #include <string.h>
 
-/**
-  * @brief  计算 CRC16-Modbus
-  */
 uint16_t proto_bin_calc_crc16(const uint8_t *buffer, uint32_t length)
 {
-    uint16_t crc = 0xFFFF;
+    uint16_t crc = 0xFFFFU;
     uint32_t i;
     uint8_t j;
 
-    for (i = 0; i < length; i++) {
-        crc ^= buffer[i];
-        for (j = 0; j < 8; j++) {
-            if (crc & 0x0001) {
-                crc = (crc >> 1) ^ 0xA001;
+    for (i = 0U; i < length; i++) {
+        crc ^= (uint16_t)buffer[i];
+        for (j = 0U; j < 8U; j++) {
+            if (crc & 0x0001U) {
+                crc = (crc >> 1) ^ 0xA001U;
             } else {
-                crc = (crc >> 1);
+                crc >>= 1;
             }
         }
     }
     return crc;
 }
 
-/**
-  * @brief  打包 50Hz 实时数据上报帧 (Cmd 0x01)
-  */
-uint32_t proto_bin_pack_telemetry(uint8_t seq, const dyno_system_status_t *status, uint8_t *tx_buf, uint32_t max_len)
+uint32_t proto_bin_pack_frame(uint8_t cmd_id, uint8_t seq, const void *payload, uint16_t payload_len, uint8_t *tx_buf, uint32_t max_len)
 {
-    uint16_t payload_len = sizeof(proto_bin_telemetry_payload_t);
-    uint32_t total_len   = 2 + 1 + 1 + 2 + payload_len + 2;
-    proto_bin_telemetry_payload_t *payload;
+    uint32_t total_len = PROTO_BIN_FRAME_OVERHEAD + (uint32_t)payload_len;
     uint16_t crc;
 
-    if (max_len < total_len || status == NULL || tx_buf == NULL) {
-        return 0;
+    if (tx_buf == NULL || max_len < total_len) {
+        return 0U;
     }
 
-    tx_buf[0] = PROTO_BIN_HEADER_HIGH;
-    tx_buf[1] = PROTO_BIN_HEADER_LOW;
-    tx_buf[2] = CMD_BIN_TELEMETRY_REPORT;
-    tx_buf[3] = seq;
-    
-    tx_buf[4] = (uint8_t)(payload_len >> 8);
-    tx_buf[5] = (uint8_t)(payload_len & 0xFF);
+    tx_buf[0] = PROTO_BIN_HEADER_BYTE0;
+    tx_buf[1] = PROTO_BIN_HEADER_BYTE1;
+    tx_buf[2] = (uint8_t)(payload_len & 0xFFU);
+    tx_buf[3] = (uint8_t)((payload_len >> 8) & 0xFFU);
+    tx_buf[4] = cmd_id;
+    tx_buf[5] = seq;
 
-    payload = (proto_bin_telemetry_payload_t *)&tx_buf[6];
-    payload->timestamp_ms = status->timestamp_ms;
-    payload->work_mode    = (uint8_t)status->mode;
-    payload->alarm_flags  = (uint8_t)status->alarm_flags;
-    payload->torque_nm    = status->torque_nm;
-    payload->speed_rpm    = status->speed_rpm;
-    payload->mech_power_w = status->mech_power_w;
-    payload->dac_voltage  = status->dac_voltage;
-    payload->dc_voltage   = status->dc_voltage;
-    payload->dc_current   = status->dc_current;
-    payload->elec_voltage = status->elec_voltage;
-    payload->elec_current = status->elec_current;
-    payload->elec_power   = status->elec_power;
-    payload->power_factor = status->power_factor;
-    payload->efficiency   = status->efficiency;
+    if (payload_len > 0U && payload != NULL) {
+        memcpy(&tx_buf[6], payload, payload_len);
+    }
 
-    crc = proto_bin_calc_crc16(tx_buf, 6 + payload_len);
-    tx_buf[6 + payload_len]     = (uint8_t)(crc & 0xFF);
-    tx_buf[6 + payload_len + 1] = (uint8_t)(crc >> 8);
+    crc = proto_bin_calc_crc16(tx_buf, 6U + (uint32_t)payload_len);
+    tx_buf[6U + payload_len] = (uint8_t)(crc & 0xFFU);
+    tx_buf[7U + payload_len] = (uint8_t)((crc >> 8) & 0xFFU);
 
     return total_len;
 }
 
-/**
-  * @brief  打包 ACK 确认响应包 (Cmd 0x80)
-  */
-uint32_t proto_bin_pack_ack(uint8_t seq, uint8_t reply_cmd, uint8_t status_code, uint8_t *tx_buf, uint32_t max_len)
+uint32_t proto_bin_pack_telemetry(uint8_t seq, const dyno_telemetry_snapshot_t *snap, uint8_t *tx_buf, uint32_t max_len)
 {
-    uint16_t payload_len = sizeof(proto_bin_ack_payload_t);
-    uint32_t total_len   = 2 + 1 + 1 + 2 + payload_len + 2;
-    proto_bin_ack_payload_t *payload;
-    uint16_t crc;
-
-    if (max_len < total_len || tx_buf == NULL) {
-        return 0;
+    if (snap == NULL) {
+        return 0U;
     }
-
-    tx_buf[0] = PROTO_BIN_HEADER_HIGH;
-    tx_buf[1] = PROTO_BIN_HEADER_LOW;
-    tx_buf[2] = CMD_BIN_ACK_RESPONSE;
-    tx_buf[3] = seq;
-    tx_buf[4] = (uint8_t)(payload_len >> 8);
-    tx_buf[5] = (uint8_t)(payload_len & 0xFF);
-
-    payload = (proto_bin_ack_payload_t *)&tx_buf[6];
-    payload->reply_cmd_id = reply_cmd;
-    payload->status_code  = status_code;
-
-    crc = proto_bin_calc_crc16(tx_buf, 6 + payload_len);
-    tx_buf[6 + payload_len]     = (uint8_t)(crc & 0xFF);
-    tx_buf[6 + payload_len + 1] = (uint8_t)(crc >> 8);
-
-    return total_len;
+    return proto_bin_pack_frame(CMD_DATA_REPORT, seq, snap, (uint16_t)sizeof(dyno_telemetry_snapshot_t), tx_buf, max_len);
 }
 
-/**
-  * @brief  解包状态机初始化
-  */
+uint32_t proto_bin_pack_register(uint8_t seq, uint8_t *tx_buf, uint32_t max_len)
+{
+    proto_register_payload_t reg;
+    reg.station_id = bsp_io_get_station_id();
+    bsp_io_get_mcu_uid(reg.mcu_uid);
+    reg.fw_version = PROTO_BIN_FW_VERSION;
+    return proto_bin_pack_frame(CMD_REGISTER, seq, &reg, (uint16_t)sizeof(reg), tx_buf, max_len);
+}
+
+uint32_t proto_bin_pack_ack(uint8_t seq, uint8_t reply_cmd, uint8_t reply_seq, uint8_t status_code, uint8_t *tx_buf, uint32_t max_len)
+{
+    proto_ack_payload_t ack;
+    ack.reply_cmd_id = reply_cmd;
+    ack.reply_seq    = reply_seq;
+    ack.status_code  = status_code;
+    return proto_bin_pack_frame(CMD_ACK, seq, &ack, (uint16_t)sizeof(ack), tx_buf, max_len);
+}
+
 void proto_bin_parser_init(proto_bin_parser_t *parser)
 {
-    if (parser) {
+    if (parser != NULL) {
         memset(parser, 0, sizeof(proto_bin_parser_t));
     }
 }
 
-/**
-  * @brief  流解析状态机 (ARMCC V5 C90 兼容)
-  */
 bool proto_bin_parse_byte(proto_bin_parser_t *p, uint8_t b)
 {
-    uint8_t header_tmp[6];
-    uint16_t crc_val;
-    uint16_t rx_crc;
-    int i, j;
+    uint8_t hdr_buf[262];
+    uint16_t calc_crc;
 
-    if (!p) return false;
+    if (p == NULL) {
+        return false;
+    }
 
     switch (p->state) {
-        case 0:
-            if (b == PROTO_BIN_HEADER_HIGH) p->state = 1;
-            break;
-
-        case 1:
-            if (b == PROTO_BIN_HEADER_LOW) {
-                p->state = 2;
-            } else {
-                p->state = (b == PROTO_BIN_HEADER_HIGH) ? 1 : 0;
+        case 0: /* Header Byte 0: 0xAA */
+            if (b == PROTO_BIN_HEADER_BYTE0) {
+                p->state = 1U;
             }
             break;
 
-        case 2:
-            p->cmd_id = b;
-            p->state = 3;
+        case 1: /* Header Byte 1: 0x55 */
+            if (b == PROTO_BIN_HEADER_BYTE1) {
+                p->state = 2U;
+            } else if (b == PROTO_BIN_HEADER_BYTE0) {
+                p->state = 1U;
+            } else {
+                p->state = 0U;
+            }
             break;
 
-        case 3:
-            p->seq = b;
-            p->state = 4;
+        case 2: /* Length Low */
+            p->rx_len = (uint16_t)b;
+            p->state  = 3U;
             break;
 
-        case 4:
-            p->rx_len = ((uint16_t)b) << 8;
-            p->state = 5;
-            break;
-
-        case 5:
-            p->rx_len |= b;
-            p->rx_cnt = 0;
+        case 3: /* Length High */
+            p->rx_len |= ((uint16_t)b << 8);
             if (p->rx_len > sizeof(p->payload_buf)) {
-                p->state = 0;
-            } else if (p->rx_len == 0) {
-                p->state = 7;
+                p->state = 0U;
             } else {
-                p->state = 6;
+                p->state = 4U;
             }
             break;
 
-        case 6:
+        case 4: /* CmdID */
+            p->cmd_id = b;
+            p->state  = 5U;
+            break;
+
+        case 5: /* Seq */
+            p->seq    = b;
+            p->rx_cnt = 0U;
+            p->state  = (p->rx_len == 0U) ? 7U : 6U;
+            break;
+
+        case 6: /* Payload */
             p->payload_buf[p->rx_cnt++] = b;
             if (p->rx_cnt >= p->rx_len) {
-                p->state = 7;
+                p->state = 7U;
             }
             break;
 
-        case 7:
-            p->payload_buf[p->rx_cnt] = b;
-            p->state = 8;
+        case 7: /* CRC16 Low */
+            p->rx_crc = (uint16_t)b;
+            p->state  = 8U;
             break;
 
-        case 8:
-            p->state = 0;
+        case 8: /* CRC16 High */
+            p->rx_crc |= ((uint16_t)b << 8);
+            p->state = 0U;
 
-            header_tmp[0] = PROTO_BIN_HEADER_HIGH;
-            header_tmp[1] = PROTO_BIN_HEADER_LOW;
-            header_tmp[2] = p->cmd_id;
-            header_tmp[3] = p->seq;
-            header_tmp[4] = (uint8_t)(p->rx_len >> 8);
-            header_tmp[5] = (uint8_t)(p->rx_len & 0xFF);
-
-            crc_val = 0xFFFF;
-            for (i = 0; i < 6; i++) {
-                crc_val ^= header_tmp[i];
-                for (j = 0; j < 8; j++) {
-                    crc_val = (crc_val & 1) ? ((crc_val >> 1) ^ 0xA001) : (crc_val >> 1);
-                }
-            }
-            for (i = 0; i < (int)p->rx_len; i++) {
-                crc_val ^= p->payload_buf[i];
-                for (j = 0; j < 8; j++) {
-                    crc_val = (crc_val & 1) ? ((crc_val >> 1) ^ 0xA001) : (crc_val >> 1);
-                }
+            hdr_buf[0] = PROTO_BIN_HEADER_BYTE0;
+            hdr_buf[1] = PROTO_BIN_HEADER_BYTE1;
+            hdr_buf[2] = (uint8_t)(p->rx_len & 0xFFU);
+            hdr_buf[3] = (uint8_t)((p->rx_len >> 8) & 0xFFU);
+            hdr_buf[4] = p->cmd_id;
+            hdr_buf[5] = p->seq;
+            if (p->rx_len > 0U) {
+                memcpy(&hdr_buf[6], p->payload_buf, p->rx_len);
             }
 
-            rx_crc = ((uint16_t)b << 8) | p->payload_buf[p->rx_cnt];
-            if (crc_val == rx_crc) {
+            calc_crc = proto_bin_calc_crc16(hdr_buf, 6U + (uint32_t)p->rx_len);
+            if (calc_crc == p->rx_crc) {
                 return true;
             }
             break;
 
         default:
-            p->state = 0;
+            p->state = 0U;
             break;
     }
+
     return false;
 }
 
-/**
-  * @brief  处理接收到的完整二进制命令帧
-  */
 void proto_bin_process_frame(uint8_t cmd_id, uint8_t seq, const uint8_t *payload, uint16_t len, uint8_t *ack_buf, uint32_t *ack_len)
 {
-    uint8_t status_code = 0;
-    proto_bin_set_mode_payload_t *set_mode;
-    proto_bin_set_pid_payload_t *pid_cmd;
+    uint8_t status_code = PROTO_ACK_OK;
+    dyno_ctrl_ctx_t ctx;
+    bool need_ack = true;
+
+    if (ack_len != NULL) {
+        *ack_len = 0U;
+    }
+
+    /* 任何合法帧均刷新以太网心跳 */
+    app_dyno_refresh_eth_hb();
+
+    if (cmd_id == CMD_HEARTBEAT) {
+        return; /* 心跳帧不回 ACK */
+    }
+
+    app_dyno_get_ctrl_ctx(&ctx);
+    if (ctx.ctrl_source != CTRL_SRC_ETH && cmd_id != CMD_SYS_CTRL) {
+        status_code = PROTO_ACK_ERR_CTRL_485;
+        if (ack_buf != NULL && ack_len != NULL) {
+            *ack_len = proto_bin_pack_ack(seq, cmd_id, seq, status_code, ack_buf, 64U);
+        }
+        return;
+    }
 
     switch (cmd_id) {
-        case CMD_BIN_SET_MODE:
-            if (len >= sizeof(proto_bin_set_mode_payload_t)) {
-                set_mode = (proto_bin_set_mode_payload_t *)payload;
-                if (set_mode->target_mode >= 1 && set_mode->target_mode <= 3) {
-                    app_dyno_set_mode((dyno_mode_t)set_mode->target_mode, set_mode->target_value);
-                } else {
-                    status_code = 1;
+        case CMD_SET_CONTROL:
+            if (len == sizeof(proto_set_control_payload_t) && payload != NULL) {
+                const proto_set_control_payload_t *p = (const proto_set_control_payload_t *)payload;
+                if (ctx.fault_locked && p->work_mode != (uint8_t)DYNO_MODE_IDLE) {
+                    status_code = PROTO_ACK_ERR_FAULT_LOCK;
+                } else if (!app_dyno_set_control(CTRL_SRC_ETH, (dyno_mode_t)p->work_mode,
+                                                 p->target_value, p->ramp_ms, p->min_speed_rpm)) {
+                    status_code = PROTO_ACK_ERR_PARAM;
                 }
             } else {
-                status_code = 3;
+                status_code = PROTO_ACK_ERR_PARAM;
             }
             break;
 
-        case CMD_BIN_ESTOP:
-            app_dyno_emergency_stop();
+        case CMD_SET_IO:
+            if (len == sizeof(proto_set_io_payload_t) && payload != NULL) {
+                const proto_set_io_payload_t *p = (const proto_set_io_payload_t *)payload;
+                if (!app_dyno_set_io(CTRL_SRC_ETH, p->io_mask)) {
+                    status_code = PROTO_ACK_ERR_FAULT_LOCK;
+                } else {
+                    bsp_io_set_relays(p->io_mask);
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
             break;
 
-        case CMD_BIN_SET_PID:
-            if (len >= sizeof(proto_bin_set_pid_payload_t)) {
-                pid_cmd = (proto_bin_set_pid_payload_t *)payload;
-                app_dyno_set_pid_config(pid_cmd->loop_type, pid_cmd->kp, pid_cmd->ki, pid_cmd->kd, pid_cmd->max_dac);
+        case CMD_SET_PID:
+            if (len == sizeof(proto_set_pid_payload_t) && payload != NULL) {
+                const proto_set_pid_payload_t *p = (const proto_set_pid_payload_t *)payload;
+                if (!app_dyno_set_pid_config(p->loop_type, p->kp, p->ki, p->kd, p->out_min, p->out_max)) {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                }
             } else {
-                status_code = 3;
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_SET_SAFETY:
+            if (len == sizeof(proto_set_safety_payload_t) && payload != NULL) {
+                const proto_set_safety_payload_t *p = (const proto_set_safety_payload_t *)payload;
+                dyno_safety_cfg_t scfg;
+                app_dyno_get_safety(&scfg);
+                scfg.max_torque_nm = p->max_torque_nm;
+                scfg.max_speed_rpm = p->max_speed_rpm;
+                scfg.max_current_a = p->max_current_a;
+                scfg.max_temp_c    = p->max_temp_c;
+                scfg.max_dac_limit = p->max_dac_limit;
+                scfg.hb_timeout_ms = p->hb_timeout_ms;
+                if (!app_dyno_set_safety(&scfg)) {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_SYS_CTRL:
+            if (len == sizeof(proto_sys_ctrl_payload_t) && payload != NULL) {
+                const proto_sys_ctrl_payload_t *p = (const proto_sys_ctrl_payload_t *)payload;
+                if (p->action == SYS_CTRL_ESTOP) {
+                    app_dyno_emergency_stop();
+                    bsp_io_set_relays(BSP_IO_RELAY_FAN);
+                } else if (p->action == SYS_CTRL_CLEAR_FAULT) {
+                    if (!bsp_io_is_estop_active()) {
+                        app_dyno_clear_fault_latch();
+                    } else {
+                        status_code = PROTO_ACK_ERR_FAULT_LOCK;
+                    }
+                } else if (p->action == SYS_CTRL_TARE_TORQUE) {
+                    dyno_persist_cfg_t cfg;
+                    memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
+                    cfg.torque_zero_mv = cs1237_get_latest_mv();
+                    (void)bsp_flash_cfg_update(&cfg, true);
+                } else {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
             }
             break;
 
         default:
-            status_code = 1;
+            status_code = PROTO_ACK_ERR_UNKNOWN_CMD;
             break;
     }
 
-    if (ack_buf && ack_len) {
-        *ack_len = proto_bin_pack_ack(seq, cmd_id, status_code, ack_buf, *ack_len);
+    if (need_ack && ack_buf != NULL && ack_len != NULL) {
+        *ack_len = proto_bin_pack_ack(seq, cmd_id, seq, status_code, ack_buf, 64U);
     }
 }

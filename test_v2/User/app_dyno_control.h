@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    app_dyno_control.h
-  * @brief   测功机加载控制与状态机管理任务头文件
+  * @brief   测功机 160Hz 数据驱动闭环与状态机控制头文件
   ******************************************************************************
   */
 
@@ -15,13 +15,23 @@
 extern "C" {
 #endif
 
-/* 初始化测功机控制任务及硬件驱动 (包含 DAC 初始化) */
-void app_dyno_control_init(void);
+#define DYNO_CTRL_FREQ_HZ     160.0f
+#define DYNO_CTRL_DT_SEC      (1.0f / DYNO_CTRL_FREQ_HZ)
 
-/* FreeRTOS 100Hz 闭环/状态机控制主任务 */
-void app_task_dyno_control(void *pvParameters);
+/* 通用抗积分饱和 PID 运行态结构体 */
+typedef struct {
+    float integral;
+    float prev_error;
+    bool  first_run;
+} dyno_pid_state_t;
 
-/* 闭环 PID 算子占位接口 (预留，后续添加闭环算法时在此扩展) */
+void  dyno_pid_reset(dyno_pid_state_t *state);
+float dyno_pid_compute(dyno_pid_state_t *state, const dyno_pid_config_t *cfg, float error, float dt);
+
+void  app_dyno_control_init(void);
+void  app_task_dyno_control(void *pvParameters);
+
+/* 兼容占位接口 */
 float dyno_pid_calc_stub(uint8_t loop_type, float target, float feedback, float dt);
 
 #ifdef __cplusplus
