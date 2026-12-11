@@ -1,0 +1,114 @@
+menu "L2 Wi-Fi to Ethernet Bridge Configuration"
+
+    menu "Wi-Fi STA (Upstream) Configuration"
+        config BRIDGE_WIFI_SSID
+            string "Wi-Fi SSID"
+            default "YourRouterSSID"
+            help
+                SSID of the upstream Wi-Fi router to connect to.
+
+        config BRIDGE_WIFI_PASSWORD
+            string "Wi-Fi Password"
+            default "YourRouterPassword"
+            help
+                WPA2/WPA3 password of the upstream Wi-Fi router.
+
+        config BRIDGE_WIFI_MAX_RETRY
+            int "Max Wi-Fi reconnect retries before backoff"
+            default 10
+            help
+                Number of fast retries before backing off (bridge continues retrying).
+    endmenu
+
+    menu "Ethernet EMAC & PHY Configuration (ESP32-P4)"
+        choice BRIDGE_ETH_PHY_MODEL
+            prompt "Ethernet PHY Chip"
+            default BRIDGE_ETH_PHY_IP101
+            help
+                Select the external RMII PHY chip connected to ESP32-P4 EMAC.
+
+            config BRIDGE_ETH_PHY_IP101
+                bool "IP101GRI"
+            config BRIDGE_ETH_PHY_LAN8720
+                bool "LAN8720 / LAN87xx"
+            config BRIDGE_ETH_PHY_RTL8201
+                bool "RTL8201"
+        endchoice
+
+        config BRIDGE_ETH_PHY_ADDR
+            int "Ethernet PHY Address"
+            range -1 31
+            default 1
+            help
+                PHY SMI address (typically 1 for IP101GRI, 0 or 1 for LAN8720/RTL8201, -1 for auto-detect).
+
+        config BRIDGE_ETH_PHY_RST_GPIO
+            int "PHY Reset GPIO (-1 if unused)"
+            range -1 54
+            default 51
+
+        config BRIDGE_ETH_MDC_GPIO
+            int "EMAC MDC GPIO"
+            range 0 54
+            default 31
+
+        config BRIDGE_ETH_MDIO_GPIO
+            int "EMAC MDIO GPIO"
+            range 0 54
+            default 52
+
+        config BRIDGE_ETH_RMII_REF_CLK_GPIO
+            int "RMII REF_CLK GPIO (50MHz)"
+            range 0 54
+            default 50
+
+        config BRIDGE_ETH_RMII_TX_EN_GPIO
+            int "RMII TX_EN GPIO"
+            range 0 54
+            default 49
+
+        config BRIDGE_ETH_RMII_TXD0_GPIO
+            int "RMII TXD0 GPIO"
+            range 0 54
+            default 34
+
+        config BRIDGE_ETH_RMII_TXD1_GPIO
+            int "RMII TXD1 GPIO"
+            range 0 54
+            default 35
+
+        config BRIDGE_ETH_RMII_CRS_DV_GPIO
+            int "RMII CRS_DV GPIO"
+            range 0 54
+            default 28
+
+        config BRIDGE_ETH_RMII_RXD0_GPIO
+            int "RMII RXD0 GPIO"
+            range 0 54
+            default 29
+
+        config BRIDGE_ETH_RMII_RXD1_GPIO
+            int "RMII RXD1 GPIO"
+            range 0 54
+            default 30
+    endmenu
+
+    menu "L2 Bridge NAT & Debug Options"
+        config BRIDGE_NAT_TABLE_SIZE
+            int "Max IP<->MAC NAT Table Entries"
+            range 4 128
+            default 32
+
+        config BRIDGE_NAT_ENTRY_TTL_SEC
+            int "NAT Entry Aging Timeout (seconds)"
+            range 30 3600
+            default 300
+
+        config BRIDGE_DEBUG_PKT_LOG
+            bool "Enable Verbose L2 Packet Rewrite Debug Logs"
+            default n
+            help
+                Print ARP, DHCP, and IPv4 MAC rewrite logs (disable for max throughput).
+    endmenu
+
+endmenu

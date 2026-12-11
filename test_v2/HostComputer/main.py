@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from tcp_manager import DynoTcpManager
+from mdns_service import DynoMdnsAdvertiser
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -103,6 +104,7 @@ def on_tcp_event(event: dict[str, Any]) -> None:
 
 
 tcp_manager = DynoTcpManager(host=TCP_HOST, port=TCP_PORT, on_event=on_tcp_event)
+mdns_advertiser = DynoMdnsAdvertiser(tcp_port=TCP_PORT)
 
 
 async def _telemetry_broadcaster() -> None:
@@ -130,6 +132,8 @@ async def lifespan(_app: FastAPI):
     tcp_manager.host = TCP_HOST
     tcp_manager.port = TCP_PORT
     tcp_manager.start()
+    mdns_advertiser.tcp_port = TCP_PORT
+    mdns_advertiser.start()
 
     t_task = asyncio.create_task(_telemetry_broadcaster())
     e_task = asyncio.create_task(_event_broadcaster())
@@ -138,6 +142,7 @@ async def lifespan(_app: FastAPI):
     finally:
         t_task.cancel()
         e_task.cancel()
+        mdns_advertiser.stop()
         tcp_manager.stop()
 
 

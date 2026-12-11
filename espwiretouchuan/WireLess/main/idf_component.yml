@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.3.0"
+  espressif/esp_wifi_remote: "^1.6.0"
+  espressif/esp_hosted: ">=2.11.0"

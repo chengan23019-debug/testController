@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "wifi_sta_remote.c"
+        "eth_driver.c"
+        "l2_bridge_nat.c"
+    INCLUDE_DIRS
+        "include"
+    REQUIRES
+        nvs_flash
+        esp_event
+        esp_netif
+        esp_eth
+        esp_wifi
+        esp_wifi_remote
+        esp_hosted
+        esp_timer
+        lwip
+)

@@ -4,6 +4,8 @@
 */
 
 #include "lwip_demo.h"
+#include "lwip/igmp.h"
+#include "mdns_app.h"
 #include "systick.h"
 #include "bsp_lan8702.h"
 #include <stdio.h>
@@ -14,6 +16,7 @@ static uint32_t sg_tcp_timer = 0;
 static uint32_t sg_arp_timer = 0;
 static uint32_t sg_dhcp_fine_timer = 0;
 static uint32_t sg_dhcp_coarse_timer = 0;
+static uint32_t sg_igmp_timer = 0;
 static uint32_t sg_dhcp_start_tick = 0;
 static uint8_t  sg_dhcp_status = 0;
 static uint8_t  sg_last_link_state = 0;
@@ -76,8 +79,9 @@ void lwip_demo_init(void)
 
     printf("[DHCP] Fast DHCP request started (Timeout: 4000ms -> Static fallback)...\r\n");
 
-    /* Initialize TCP Client Application */
+    /* Initialize TCP Client Application & mDNS Discovery */
     tcp_client_app_init();
+    mdns_app_init();
 }
 
 void lwip_demo_poll(void)
@@ -130,6 +134,12 @@ void lwip_demo_poll(void)
         dhcp_coarse_tmr();
     }
 
+    /* 6b. Handle IGMP Timer (~100ms, required for mDNS multicast 224.0.0.251) */
+    if ((now - sg_igmp_timer) >= IGMP_TMR_INTERVAL) {
+        sg_igmp_timer = now;
+        igmp_tmr();
+    }
+
     /* 7. Check DHCP bound status and print IP when acquired */
     if ((g_netif.dhcp != NULL) && (g_netif.dhcp->state == DHCP_BOUND)) {
         if (sg_dhcp_status == 0) {
@@ -167,6 +177,7 @@ void lwip_demo_poll(void)
         }
     }
 
-    /* 9. Poll TCP Client Connection & Auto-Reconnect State Machine */
+    /* 9. Poll mDNS Discovery/Responder & TCP Client Auto-Reconnect */
+    mdns_app_poll();
     tcp_client_app_poll();
 }

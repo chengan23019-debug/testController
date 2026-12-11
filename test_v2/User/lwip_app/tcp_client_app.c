@@ -67,8 +67,19 @@ void tcp_client_app_init(void)
 */
 void tcp_client_set_server(uint8_t ip0, uint8_t ip1, uint8_t ip2, uint8_t ip3, uint16_t port)
 {
-    IP4_ADDR(&g_server_ip, ip0, ip1, ip2, ip3);
+    struct ip_addr new_ip;
+    IP4_ADDR(&new_ip, ip0, ip1, ip2, ip3);
+
+    /* Avoid tearing down an active or in-progress connection if target is unchanged */
+    if (g_server_ip.addr == new_ip.addr && g_server_port == port &&
+        (g_client_state == TCP_CLIENT_CONNECTED || g_client_state == TCP_CLIENT_CONNECTING)) {
+        return;
+    }
+
+    g_server_ip = new_ip;
     g_server_port = port;
+    printf("[TCP Client] Target server updated to %u.%u.%u.%u:%u\r\n",
+           ip0, ip1, ip2, ip3, port);
 
     /* If currently connected or connecting, disconnect to reconnect to new server */
     if (g_client_pcb != NULL) {
@@ -76,7 +87,8 @@ void tcp_client_set_server(uint8_t ip0, uint8_t ip1, uint8_t ip2, uint8_t ip3, u
         g_client_pcb = NULL;
     }
     g_client_state = TCP_CLIENT_DISCONNECTED;
-    g_last_reconnect_tick = sys_now() - TCP_CLIENT_RECONNECT_INTERVAL_MS;
+    g_reconnect_backoff_ms = 1000U;
+    g_last_reconnect_tick = sys_now() - g_reconnect_backoff_ms;
 }
 
 /*!

@@ -237,6 +237,9 @@ int bsp_lan8720_init(void)
         return LAN8720_ERROR;
     }
 
+    /* Pass all multicast frames so LwIP IGMP / mDNS (224.0.0.251) packets are received */
+    enet_fliter_feature_enable(ENET_MULTICAST_FILTER_PASS);
+
     /* Ensure LAN8720 PHY keeps Auto-Negotiation Enabled (BCR = 0x1000) */
     bsp_lan8720_write_phy_reg(sg_phy_addr, PHY_BCR, PHY_BCR_AUTONEG_ENABLE);
 

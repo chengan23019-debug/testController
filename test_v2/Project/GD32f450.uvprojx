@@ -680,6 +680,11 @@
               <FilePath>..\LwIP\src\core\ipv4\ip.c</FilePath>
             </File>
             <File>
+              <FileName>igmp.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\LwIP\src\core\ipv4\igmp.c</FilePath>
+            </File>
+            <File>
               <FileName>ip_addr.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\LwIP\src\core\ipv4\ip_addr.c</FilePath>
@@ -723,6 +728,11 @@
               <FileName>tcp_client_app.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\lwip_app\tcp_client_app.c</FilePath>
+            </File>
+            <File>
+              <FileName>mdns_app.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\lwip_app\mdns_app.c</FilePath>
             </File>
             <File>
               <FileName>tcp_server_demo.c</FileName>
