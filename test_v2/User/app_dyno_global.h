@@ -153,6 +153,9 @@ void app_dyno_get_snapshot(dyno_telemetry_snapshot_t *out_snap);
 void app_dyno_get_ctrl_ctx(dyno_ctrl_ctx_t *out_ctx);
 bool app_dyno_is_fault_locked(void);
 bool app_dyno_is_active_mode(void);
+/* [TEMP DEV] 临时开发调试: 强制待机态也以 50Hz 上报 (后续移除) */
+void app_dyno_set_dev_force_50hz(bool enable);
+bool app_dyno_get_dev_force_50hz(void);
 
 /* 控制指令写入 API (带 fault_locked 与 ControlSource 检查) */
 bool app_dyno_set_control(dyno_ctrl_source_t src, dyno_mode_t mode, float target_value, uint16_t ramp_ms, float min_speed_rpm);

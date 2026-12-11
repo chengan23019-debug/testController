@@ -12,3 +12,8 @@ test_v2/Project/log.txt
 # OS / Editor temporary files
 .DS_Store
 Thumbs.db
+
+# Python / uv virtual environments & cache
+.venv/
+__pycache__/
+*.py[cod]

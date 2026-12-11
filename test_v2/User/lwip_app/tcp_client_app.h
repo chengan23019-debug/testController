@@ -25,8 +25,8 @@ extern "C" {
 /* Default Target Center Server Configuration */
 #define TCP_CLIENT_DEFAULT_SERVER_IP0   192
 #define TCP_CLIENT_DEFAULT_SERVER_IP1   168
-#define TCP_CLIENT_DEFAULT_SERVER_IP2   24
-#define TCP_CLIENT_DEFAULT_SERVER_IP3   73
+#define TCP_CLIENT_DEFAULT_SERVER_IP2   1
+#define TCP_CLIENT_DEFAULT_SERVER_IP3   101
 #define TCP_CLIENT_DEFAULT_SERVER_PORT  8080
 
 /* TCP Client Reconnect Interval (ms) */

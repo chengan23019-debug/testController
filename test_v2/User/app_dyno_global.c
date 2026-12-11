@@ -13,6 +13,7 @@
 static dyno_telemetry_snapshot_t g_snapshot;
 static dyno_ctrl_ctx_t           g_ctrl_ctx;
 static dyno_pid_config_t         g_pid_cfgs[DYNO_PID_LOOP_COUNT];
+static volatile bool             g_dev_force_50hz = false; /* [TEMP DEV] 后续移除 */
 
 static uint32_t get_now_ms(void)
 {
@@ -145,6 +146,16 @@ bool app_dyno_is_active_mode(void)
     active = (g_ctrl_ctx.mode != DYNO_MODE_IDLE);
     taskEXIT_CRITICAL();
     return active;
+}
+
+void app_dyno_set_dev_force_50hz(bool enable)
+{
+    g_dev_force_50hz = enable;
+}
+
+bool app_dyno_get_dev_force_50hz(void)
+{
+    return g_dev_force_50hz;
 }
 
 bool app_dyno_set_control(dyno_ctrl_source_t src, dyno_mode_t mode, float target_value, uint16_t ramp_ms, float min_speed_rpm)

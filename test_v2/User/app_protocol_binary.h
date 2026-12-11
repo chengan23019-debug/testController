@@ -38,6 +38,9 @@ extern "C" {
 #define SYS_CTRL_ESTOP            1U
 #define SYS_CTRL_CLEAR_FAULT      2U
 #define SYS_CTRL_TARE_TORQUE      3U
+/* [TEMP DEV] 临时开发调试动作: 强制 50Hz 上报开关 (后续移除) */
+#define SYS_CTRL_DEV_FORCE_50HZ_ON   10U
+#define SYS_CTRL_DEV_FORCE_50HZ_OFF  11U
 
 /* CMD_ACK 状态码 */
 #define PROTO_ACK_OK              0U

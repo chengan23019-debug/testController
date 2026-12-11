@@ -46,9 +46,9 @@ extern "C" {
  * ============================================================================
  */
 #define JSY_MK1031_DEFAULT_ADDR        0x01U      /* 默认从机地址 */
-#define JSY_MK1031_DEFAULT_BAUD        19200U     /* 默认波特率 19200 8-N-1 */
-#define JSY_MK1031_POLL_TIMEOUT_MS     50U        /* 单次轮询最大等待超时 (ms) */
-#define JSY_MK1031_SILENCE_MS          4U         /* 帧尾静默判定时间 (ms, 19200bps) */
+#define JSY_MK1031_DEFAULT_BAUD        9600U      /* 默认波特率 9600 8-N-1 (出厂默认) */
+#define JSY_MK1031_POLL_TIMEOUT_MS     80U        /* 单次轮询最大等待超时 (ms, 适配 9600bps 35字节收发) */
+#define JSY_MK1031_SILENCE_MS          5U         /* 帧尾静默判定时间 (ms, 9600bps 3.5字符约3.65ms) */
 
 /* Modbus 功能码 */
 #define MODBUS_FC_READ_HOLDING_REGS    0x03U      /* 读保持寄存器 */

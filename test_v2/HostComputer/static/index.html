@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GD32F470 测功机上位机监控系统</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="wsDot"></span>
+      <div>
+        <h1>GD32F470 测功机上位机</h1>
+        <span class="subtitle" id="serverInfo">TCP :8080 | WebSocket 连接中...</span>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="station-picker">
+        <label for="stationSelect">台位节点</label>
+        <select id="stationSelect">
+          <option value="">等待 GD32 上线...</option>
+        </select>
+      </div>
+
+      <button class="btn btn-ghost" id="btnHeartbeat" title="切换 500ms 下行心跳">
+        心跳: <strong id="hbLabel">开启</strong>
+      </button>
+
+      <!-- [TEMP DEV] 临时开发调试按钮: 强制待机态也以 50Hz 上报，后续移除 -->
+      <button class="btn btn-ghost" id="btnDevForce50Hz" title="[临时开发] 放开待机 2Hz 限制，强制 50Hz 上报">
+        50Hz(临时): <strong id="force50HzLabel">关</strong>
+      </button>
+
+      <div class="btn-group">
+        <button class="btn btn-secondary" id="btnRecord">开始录波</button>
+        <button class="btn btn-ghost" id="btnDownloadCsv" disabled>导出 CSV</button>
+      </div>
+
+      <div class="btn-group">
+        <button class="btn btn-warning" id="btnTare" title="扭矩去皮归零并存 Flash">去皮</button>
+        <button class="btn btn-info" id="btnClearFault" title="清除故障锁存">清故障</button>
+        <button class="btn btn-danger" id="btnEstop" title="立即切断电源并归零 DAC">急停 E-STOP</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="banner hidden" id="alarmBanner"></div>
+
+  <main class="container">
+    <!-- Status Strip -->
+    <section class="status-strip">
+      <div class="pill"><span>连接状态</span><strong id="stConn">未连接</strong></div>
+      <div class="pill"><span>当前模式</span><strong id="stMode">--</strong></div>
+      <div class="pill"><span>控制权</span><strong id="stCtrlSrc">--</strong></div>
+      <div class="pill"><span>电参类型</span><strong id="stElecType">--</strong></div>
+      <div class="pill"><span>功率因数 / 频率</span><strong id="stPfFreq">--</strong></div>
+      <div class="pill"><span>接收速率 / 丢包</span><strong id="stRate">0 Hz / 0 CRC</strong></div>
+      <div class="pill"><span>固件 / UID</span><strong id="stFw">--</strong></div>
+    </section>
+
+    <!-- KPI Cards -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">机械扭矩 (Torque)</div>
+        <div class="kpi-value" id="valTorque">--</div>
+        <div class="kpi-unit">N·m</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">电机转速 (Speed)</div>
+        <div class="kpi-value" id="valSpeed">--</div>
+        <div class="kpi-unit">RPM</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">机械输出功率 (P_mech)</div>
+        <div class="kpi-value" id="valMechPwr">--</div>
+        <div class="kpi-unit">W</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">DAC 控制电压</div>
+        <div class="kpi-value" id="valDac">--</div>
+        <div class="kpi-unit">V</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">输入电压 (U)</div>
+        <div class="kpi-value" id="valElecV">--</div>
+        <div class="kpi-unit">V</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">输入电流 (I)</div>
+        <div class="kpi-value" id="valElecI">--</div>
+        <div class="kpi-unit">A</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">输入有功功率 (P_elec)</div>
+        <div class="kpi-value" id="valElecPwr">--</div>
+        <div class="kpi-unit">W</div>
+      </div>
+      <div class="kpi-card accent">
+        <div class="kpi-label">整机效率 (Efficiency)</div>
+        <div class="kpi-value" id="valEff">--</div>
+        <div class="kpi-unit">%</div>
+      </div>
+    </section>
+
+    <!-- Main Workspace: Chart + Control -->
+    <section class="workspace">
+      <div class="panel chart-panel">
+        <div class="panel-header">
+          <h2>实时波形监控 (50Hz 采样 / 15Hz 刷新)</h2>
+          <div class="chart-controls">
+            <select id="timeWindow">
+              <option value="10">最近 10s</option>
+              <option value="30" selected>最近 30s</option>
+              <option value="60">最近 60s</option>
+            </select>
+            <button class="btn btn-sm btn-ghost" id="btnPauseChart">暂停波形</button>
+            <button class="btn btn-sm btn-ghost" id="btnClearChart">清空</button>
+          </div>
+        </div>
+        <div class="channel-toggles" id="channelToggles"></div>
+        <div class="canvas-wrap">
+          <canvas id="waveCanvas"></canvas>
+          <div class="chart-tooltip hidden" id="chartTooltip"></div>
+        </div>
+      </div>
+
+      <div class="side-column">
+        <div class="panel control-panel">
+          <div class="tabs">
+            <button class="tab active" data-tab="tabControl">运行控制</button>
+            <button class="tab" data-tab="tabPid">PID 整定</button>
+            <button class="tab" data-tab="tabSafety">安全红线</button>
+          </div>
+
+          <!-- Tab 1: Control -->
+          <div class="tab-body active" id="tabControl">
+            <form id="formControl" class="form-grid">
+              <div class="field">
+                <label for="ctrlMode">控制模式</label>
+                <select id="ctrlMode">
+                  <option value="0">0 - IDLE (待机卸荷)</option>
+                  <option value="1">1 - OPEN_LOOP (开环 DAC 电压)</option>
+                  <option value="2">2 - CONST_TORQUE (恒扭矩 N·m)</option>
+                  <option value="3">3 - CONST_SPEED (恒转速 RPM)</option>
+                  <option value="4">4 - CONST_PIN (恒输入功率 W)</option>
+                  <option value="5">5 - CONST_POUT (恒输出功率 W)</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="ctrlTarget" id="lblTarget">目标值</label>
+                  <input type="number" step="any" id="ctrlTarget" value="0" required />
+                </div>
+                <div class="field">
+                  <label for="ctrlRamp">斜坡时间 (ms)</label>
+                  <input type="number" id="ctrlRamp" value="200" min="0" max="60000" required />
+                </div>
+              </div>
+              <div class="field" id="fieldMinSpeed">
+                <label for="ctrlMinSpeed">P_out 失速保护下限 (RPM)</label>
+                <input type="number" step="any" id="ctrlMinSpeed" value="300" min="0" />
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary">下发控制指令</button>
+                <button type="button" class="btn btn-secondary" id="btnIdle">一键待机 (IDLE)</button>
+              </div>
+            </form>
+
+            <div class="divider"></div>
+            <div class="io-section">
+              <span class="section-title">继电器 I/O 控制</span>
+              <div class="io-toggles">
+                <label class="switch-card">
+                  <input type="checkbox" id="ioPower" />
+                  <span>Bit0 工具主电源</span>
+                </label>
+                <label class="switch-card">
+                  <input type="checkbox" id="ioFan" />
+                  <span>Bit1 散热风扇</span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnApplyIo">应用 I/O</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: PID -->
+          <div class="tab-body" id="tabPid">
+            <form id="formPid" class="form-grid">
+              <div class="field">
+                <label for="pidLoop">PID 闭环通道</label>
+                <select id="pidLoop">
+                  <option value="0">0 - 扭矩环 (Torque)</option>
+                  <option value="1">1 - 转速环 (Speed)</option>
+                  <option value="2">2 - 输入功率环 (P_in)</option>
+                  <option value="3">3 - 输出功率环 (P_out)</option>
+                </select>
+              </div>
+              <div class="field-row three">
+                <div class="field">
+                  <label for="pidKp">Kp</label>
+                  <input type="number" step="any" id="pidKp" value="0.1" required />
+                </div>
+                <div class="field">
+                  <label for="pidKi">Ki</label>
+                  <input type="number" step="any" id="pidKi" value="0.02" required />
+                </div>
+                <div class="field">
+                  <label for="pidKd">Kd</label>
+                  <input type="number" step="any" id="pidKd" value="0.0" required />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="pidOutMin">输出下限</label>
+                  <input type="number" step="any" id="pidOutMin" value="0.0" required />
+                </div>
+                <div class="field">
+                  <label for="pidOutMax">输出上限</label>
+                  <input type="number" step="any" id="pidOutMax" value="3.3" required />
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary">下发 PID 参数</button>
+            </form>
+          </div>
+
+          <!-- Tab 3: Safety -->
+          <div class="tab-body" id="tabSafety">
+            <form id="formSafety" class="form-grid">
+              <div class="field-row">
+                <div class="field">
+                  <label for="safeTorque">最大扭矩 (N·m)</label>
+                  <input type="number" step="any" id="safeTorque" value="20.0" required />
+                </div>
+                <div class="field">
+                  <label for="safeSpeed">最大转速 (RPM)</label>
+                  <input type="number" step="any" id="safeSpeed" value="10000" required />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="safeCurr">最大电流 (A)</label>
+                  <input type="number" step="any" id="safeCurr" value="30.0" required />
+                </div>
+                <div class="field">
+                  <label for="safeTemp">最高温度 (°C)</label>
+                  <input type="number" step="any" id="safeTemp" value="85.0" required />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="safeDac">DAC 上限 (V)</label>
+                  <input type="number" step="any" id="safeDac" value="3.3" min="0" max="3.3" required />
+                </div>
+                <div class="field">
+                  <label for="safeHb">心跳超时 (ms)</label>
+                  <input type="number" id="safeHb" value="2000" min="500" max="60000" required />
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary">下发安全红线</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Event Log -->
+        <div class="panel log-panel">
+          <div class="panel-header">
+            <h2>指令应答与系统日志</h2>
+            <button class="btn btn-sm btn-ghost" id="btnClearLog">清空</button>
+          </div>
+          <div class="log-list" id="logList"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

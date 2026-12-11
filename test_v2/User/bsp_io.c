@@ -14,16 +14,19 @@ void bsp_io_init(void)
 {
 #ifdef DYNO_IO_ENABLE_HW_PINS
     rcu_periph_clock_enable(BSP_RELAY_PWR_RCU);
-    rcu_periph_clock_enable(BSP_RELAY_FAN_RCU);
-    rcu_periph_clock_enable(BSP_ESTOP_IN_RCU);
-
     gpio_mode_set(BSP_RELAY_PWR_PORT, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, BSP_RELAY_PWR_PIN);
     gpio_output_options_set(BSP_RELAY_PWR_PORT, GPIO_OTYPE_PP, GPIO_OSPEED_50MHZ, BSP_RELAY_PWR_PIN);
 
+#ifdef BSP_RELAY_FAN_PORT
+    rcu_periph_clock_enable(BSP_RELAY_FAN_RCU);
     gpio_mode_set(BSP_RELAY_FAN_PORT, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, BSP_RELAY_FAN_PIN);
     gpio_output_options_set(BSP_RELAY_FAN_PORT, GPIO_OTYPE_PP, GPIO_OSPEED_50MHZ, BSP_RELAY_FAN_PIN);
+#endif
 
+#ifdef BSP_ESTOP_IN_PORT
+    rcu_periph_clock_enable(BSP_ESTOP_IN_RCU);
     gpio_mode_set(BSP_ESTOP_IN_PORT, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, BSP_ESTOP_IN_PIN);
+#endif
 #endif
     bsp_io_set_relays(0U);
 }
@@ -39,11 +42,13 @@ void bsp_io_set_relays(uint8_t io_mask)
         gpio_bit_reset(BSP_RELAY_PWR_PORT, BSP_RELAY_PWR_PIN);
     }
 
+#ifdef BSP_RELAY_FAN_PORT
     if (sg_relay_state & BSP_IO_RELAY_FAN) {
         gpio_bit_set(BSP_RELAY_FAN_PORT, BSP_RELAY_FAN_PIN);
     } else {
         gpio_bit_reset(BSP_RELAY_FAN_PORT, BSP_RELAY_FAN_PIN);
     }
+#endif
 #endif
 }
 
@@ -54,7 +59,7 @@ uint8_t bsp_io_get_relays(void)
 
 bool bsp_io_is_estop_active(void)
 {
-#ifdef DYNO_IO_ENABLE_HW_PINS
+#if defined(DYNO_IO_ENABLE_HW_PINS) && defined(BSP_ESTOP_IN_PORT)
     return (gpio_input_bit_get(BSP_ESTOP_IN_PORT, BSP_ESTOP_IN_PIN) == BSP_ESTOP_ACTIVE_LEVEL);
 #else
     return false;

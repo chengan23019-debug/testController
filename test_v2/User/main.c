@@ -75,8 +75,8 @@ static void app_task_network(void *pvParameters)
         /* 1. 非阻塞 LwIP 网络报文收发、内部定时器与客户端指数退避自动重连 */
         lwip_demo_poll();
 
-        /* 2. 动态调频遥测推流: 运行态 50Hz (20ms) / 待机态 2Hz (500ms) */
-        report_interval_ms = app_dyno_is_active_mode() ? 20U : 500U;
+        /* 2. 动态调频遥测推流: 运行态(或[TEMP DEV]强制50Hz) 50Hz (20ms) / 待机态 2Hz (500ms) */
+        report_interval_ms = (app_dyno_is_active_mode() || app_dyno_get_dev_force_50hz()) ? 20U : 500U;
         if ((sys_now() - last_telemetry_ticks) >= report_interval_ms) {
             last_telemetry_ticks = sys_now();
             if (tcp_client_is_connected()) {

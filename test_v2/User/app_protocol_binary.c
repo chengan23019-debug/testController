@@ -282,6 +282,10 @@ void proto_bin_process_frame(uint8_t cmd_id, uint8_t seq, const uint8_t *payload
                     memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
                     cfg.torque_zero_mv = cs1237_get_latest_mv();
                     (void)bsp_flash_cfg_update(&cfg, true);
+                } else if (p->action == SYS_CTRL_DEV_FORCE_50HZ_ON) {
+                    app_dyno_set_dev_force_50hz(true);
+                } else if (p->action == SYS_CTRL_DEV_FORCE_50HZ_OFF) {
+                    app_dyno_set_dev_force_50hz(false);
                 } else {
                     status_code = PROTO_ACK_ERR_PARAM;
                 }
