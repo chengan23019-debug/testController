@@ -15,14 +15,32 @@
 /* 无脉冲超时判定阈值 (1.5 秒无新脉冲判定为 0 Hz) */
 #define SPEED_TIMEOUT_US        1500000U
 
+/* 硬件防抖后的软件最小周期门限 (5us 对应 200kHz，过滤异常高频毛刺) */
+#define SPEED_MIN_PERIOD_US     5U
+
+/* 脉冲时间戳环形缓冲区大小 (必须为 2 的幂，用于整圈滑动多周期测速) */
+#define SPEED_CAP_RING_SIZE     32U
+#define SPEED_CAP_RING_MASK     (SPEED_CAP_RING_SIZE - 1U)
+
+/* 自适应滑动窗口时间参数 (us) */
+#define SPEED_WIN_TARGET_US     150000U   /* 目标窗口时长 150ms */
+#define SPEED_WIN_MAX_US        250000U   /* 窗口最大时长 250ms (兼顾动态响应) */
+#define SPEED_REV_MAX_US        500000U   /* 允许按整圈对齐的最大单圈耗时 500ms (>=120RPM) */
+
+/* 一阶低通滤波时间常数 (秒)，平滑残余微小机械抖动 */
+#define SPEED_LPF_TAU_SEC       0.08f
+
 typedef struct {
-    volatile uint32_t total_pulses;    /* 累计总脉冲数 */
-    volatile uint32_t last_cap_us;     /* 最近一次捕获时间戳 (1us/tick) */
-    volatile uint32_t last_period_us;  /* 最近一次单周期 (us) */
-    volatile uint32_t win_pulses;      /* 当前统计窗口内捕获脉冲数 */
-    volatile uint32_t win_first_us;    /* 当前统计窗口内首个脉冲时间戳 */
-    volatile uint32_t win_last_us;     /* 当前统计窗口内末个脉冲时间戳 */
-    volatile uint8_t  has_captured;    /* 是否已捕获过首个脉冲 */
+    volatile uint32_t total_pulses;                  /* 累计总脉冲数 */
+    volatile uint32_t last_cap_us;                   /* 最近一次捕获时间戳 (1us/tick) */
+    volatile uint32_t last_period_us;                /* 最近一次单周期 (us) */
+    volatile uint32_t cap_ring[SPEED_CAP_RING_SIZE]; /* 脉冲时间戳环形队列 */
+    volatile uint8_t  ring_head;                     /* 下一个写入位置 */
+    volatile uint8_t  ring_count;                    /* 当前有效时间戳数量 (0..32) */
+    volatile uint8_t  has_captured;                  /* 是否已捕获过首个脉冲 */
+    float             filt_freq_hz;                  /* 低通滤波后的频率 (Hz) */
+    uint32_t          filt_last_us;                  /* 上次滤波更新时间戳 (us) */
+    uint8_t           filt_inited;                   /* 滤波器是否已初始化 */
 } speed_ch_state_t;
 
 static uint16_t sg_ppr = SPEED_PULSE_PPR;
@@ -60,12 +78,12 @@ void bsp_timer_init(void)
     timer_initpara.repetitioncounter = 0;
     timer_init(SPEED_TIMER, &timer_initpara);
 
-    /* 5. 配置通道 0 (PA15) 与通道 3 (PA3) 硬件上升沿输入捕获 (先关闭数字滤波便于调试) */
+    /* 5. 配置通道 0 (PA15) 与通道 3 (PA3) 硬件上升沿输入捕获，开启数字滤波 (fDTS/4, N=6) 抑制边沿毛刺 */
     timer_channel_input_struct_para_init(&timer_icinitpara);
     timer_icinitpara.icpolarity  = TIMER_IC_POLARITY_RISING;
     timer_icinitpara.icselection = TIMER_IC_SELECTION_DIRECTTI;
     timer_icinitpara.icprescaler = TIMER_IC_PSC_DIV1;
-    timer_icinitpara.icfilter    = 0;
+    timer_icinitpara.icfilter    = 6U;
     timer_input_capture_config(SPEED_TIMER, SPEED_TIMER_CHANNEL, &timer_icinitpara);
     timer_input_capture_config(SPEED_TIMER, SPEED_TIMER_CHANNEL2, &timer_icinitpara);
 
@@ -108,60 +126,151 @@ uint32_t bsp_timer_get_total_pulses(void)
 }
 
 /**
- * @brief  多周期精确 M/T 测频法获取实时脉冲频率 (Hz)
+ * @brief  整圈优先滑动窗口 M/T 测频 + 一阶低通滤波获取平稳实时脉冲频率 (Hz)
  * @param  ch: 0=PA15(IN1), 1=PA3(IN2)
- * @return 脉冲频率 (Hz)
+ * @return 平滑后的脉冲频率 (Hz)
  */
 float bsp_timer_get_freq_hz(uint8_t ch)
 {
+    uint32_t ring_snap[SPEED_CAP_RING_SIZE];
     uint32_t now_us;
-    uint32_t win_pulses;
-    uint32_t win_first_us;
-    uint32_t win_last_us;
     uint32_t last_cap_us;
     uint32_t last_period_us;
+    uint32_t dt_now_us;
+    uint32_t filt_dt_us;
+    uint32_t span_us = 0U;
+    uint32_t next_span_us;
+    uint32_t newest_idx;
+    uint32_t oldest_idx;
+    uint32_t n_periods;
+    uint32_t max_periods;
+    uint32_t ppr;
+    uint32_t k;
+    uint32_t int_flag;
+    uint8_t  ring_head;
+    uint8_t  ring_count;
     uint8_t  has_cap;
-    uint32_t span_us;
+    float    raw_freq_hz;
+    float    decay_freq_hz;
+    float    dt_s;
+    float    alpha;
 
     if (ch > SPEED_CH_IN2) {
         return 0.0f;
     }
 
-    /* 原子快照并复位当前统计窗口 */
-    timer_interrupt_disable(SPEED_TIMER, (ch == SPEED_CH_IN1) ? TIMER_INT_CH0 : TIMER_INT_CH3);
+    int_flag = (ch == SPEED_CH_IN1) ? TIMER_INT_CH0 : TIMER_INT_CH3;
+
+    /* 原子快照环形捕获缓冲区 (只读不清空，支持 160Hz 高频调用且多调用者安全) */
+    timer_interrupt_disable(SPEED_TIMER, int_flag);
     now_us         = timer_counter_read(SPEED_TIMER);
-    win_pulses     = sg_ch[ch].win_pulses;
-    win_first_us   = sg_ch[ch].win_first_us;
-    win_last_us    = sg_ch[ch].win_last_us;
+    ring_head      = sg_ch[ch].ring_head;
+    ring_count     = sg_ch[ch].ring_count;
     last_cap_us    = sg_ch[ch].last_cap_us;
     last_period_us = sg_ch[ch].last_period_us;
     has_cap        = sg_ch[ch].has_captured;
-    sg_ch[ch].win_pulses = 0U;
-    timer_interrupt_enable(SPEED_TIMER, (ch == SPEED_CH_IN1) ? TIMER_INT_CH0 : TIMER_INT_CH3);
+    if (ring_count > 0U) {
+        memcpy(ring_snap, (const void *)sg_ch[ch].cap_ring, sizeof(ring_snap));
+    }
+    timer_interrupt_enable(SPEED_TIMER, int_flag);
 
-    if (!has_cap) {
+    if (!has_cap || ring_count == 0U) {
+        sg_ch[ch].filt_freq_hz = 0.0f;
+        sg_ch[ch].filt_inited  = 0U;
         return 0.0f;
     }
 
-    /* 超时未收到新脉冲，判定信号停止 */
-    if ((uint32_t)(now_us - last_cap_us) > SPEED_TIMEOUT_US) {
+    dt_now_us = (uint32_t)(now_us - last_cap_us);
+
+    /* 超时未收到新脉冲，判定信号停止并复位滤波器 */
+    if (dt_now_us > SPEED_TIMEOUT_US) {
+        sg_ch[ch].filt_freq_hz = 0.0f;
+        sg_ch[ch].filt_inited  = 0U;
         return 0.0f;
     }
 
-    /* 窗口内收到 >=2 个脉冲：采用多周期精准 M/T 法，无 ±1 脉冲误差 */
-    if (win_pulses >= 2U) {
-        span_us = (uint32_t)(win_last_us - win_first_us);
+    raw_freq_hz = 0.0f;
+
+    if (ring_count >= 2U) {
+        max_periods = (uint32_t)(ring_count - 1U);
+        newest_idx  = ((uint32_t)ring_head + SPEED_CAP_RING_SIZE - 1U) & SPEED_CAP_RING_MASK;
+        ppr         = (uint32_t)sg_ppr;
+        n_periods   = 0U;
+
+        /* 优先按码盘整圈 (k * PPR) 截取滑动窗口，彻底抵消齿距不均与安装偏心误差 */
+        if (ppr > 0U && ppr <= max_periods) {
+            oldest_idx = (newest_idx + SPEED_CAP_RING_SIZE - ppr) & SPEED_CAP_RING_MASK;
+            span_us    = (uint32_t)(ring_snap[newest_idx] - ring_snap[oldest_idx]);
+            if (span_us > 0U && span_us <= SPEED_REV_MAX_US) {
+                n_periods = ppr;
+                /* 高转速下尝试扩展到多整圈，使窗口尽量接近 150~250ms 进一步提升精度 */
+                for (k = 2U; (k * ppr) <= max_periods; k++) {
+                    oldest_idx   = (newest_idx + SPEED_CAP_RING_SIZE - (k * ppr)) & SPEED_CAP_RING_MASK;
+                    next_span_us = (uint32_t)(ring_snap[newest_idx] - ring_snap[oldest_idx]);
+                    if (next_span_us <= SPEED_WIN_MAX_US) {
+                        n_periods = k * ppr;
+                        span_us   = next_span_us;
+                        if (span_us >= SPEED_WIN_TARGET_US) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* 极低速 (<120RPM) 或刚启动未满一圈：按最大 250ms 窗口尽量多取周期 */
+        if (n_periods == 0U) {
+            n_periods  = 1U;
+            oldest_idx = (newest_idx + SPEED_CAP_RING_SIZE - 1U) & SPEED_CAP_RING_MASK;
+            span_us    = (uint32_t)(ring_snap[newest_idx] - ring_snap[oldest_idx]);
+            for (k = 2U; k <= max_periods; k++) {
+                oldest_idx   = (newest_idx + SPEED_CAP_RING_SIZE - k) & SPEED_CAP_RING_MASK;
+                next_span_us = (uint32_t)(ring_snap[newest_idx] - ring_snap[oldest_idx]);
+                if (next_span_us <= SPEED_WIN_MAX_US) {
+                    n_periods = k;
+                    span_us   = next_span_us;
+                } else {
+                    break;
+                }
+            }
+        }
+
         if (span_us > 0U) {
-            return ((float)(win_pulses - 1U) * 1000000.0f) / (float)span_us;
+            raw_freq_hz = ((float)n_periods * 1000000.0f) / (float)span_us;
+        }
+    } else if (last_period_us > 0U) {
+        raw_freq_hz = 1000000.0f / (float)last_period_us;
+    }
+
+    /* 急减速/停机衰减钳位：若距上次脉冲已远超 2 倍周期，按当前等待时间动态下压频率 */
+    if (last_period_us > 0U && dt_now_us > 50000U && dt_now_us > (last_period_us * 2U)) {
+        decay_freq_hz = 1000000.0f / (float)dt_now_us;
+        if (raw_freq_hz > decay_freq_hz) {
+            raw_freq_hz = decay_freq_hz;
         }
     }
 
-    /* 低频场景 (窗口内仅 0~1 个脉冲但未超时)：回退使用最近一次单周期 */
-    if (last_period_us > 0U) {
-        return 1000000.0f / (float)last_period_us;
+    /* 自适应时间步长一阶低通滤波 (平滑残余微小机械/负载脉动) */
+    if (!sg_ch[ch].filt_inited) {
+        sg_ch[ch].filt_freq_hz = raw_freq_hz;
+        sg_ch[ch].filt_last_us = now_us;
+        sg_ch[ch].filt_inited  = 1U;
+    } else {
+        filt_dt_us = (uint32_t)(now_us - sg_ch[ch].filt_last_us);
+        if (filt_dt_us > 0U) {
+            sg_ch[ch].filt_last_us = now_us;
+            dt_s  = (float)filt_dt_us * 1e-6f;
+            alpha = dt_s / (SPEED_LPF_TAU_SEC + dt_s);
+            if (alpha > 1.0f) {
+                alpha = 1.0f;
+            }
+            sg_ch[ch].filt_freq_hz += alpha * (raw_freq_hz - sg_ch[ch].filt_freq_hz);
+        }
     }
 
-    return 0.0f;
+    return sg_ch[ch].filt_freq_hz;
 }
 
 /**
@@ -189,20 +298,33 @@ float bsp_timer_get_speed_rpm(void)
  */
 static void speed_capture_record_isr(speed_ch_state_t *st, uint32_t cap_us)
 {
-    st->total_pulses++;
+    uint32_t period_us;
 
     if (st->has_captured) {
-        st->last_period_us = (uint32_t)(cap_us - st->last_cap_us);
+        period_us = (uint32_t)(cap_us - st->last_cap_us);
+        if (period_us < SPEED_MIN_PERIOD_US) {
+            return;
+        }
+        if (period_us > SPEED_TIMEOUT_US) {
+            /* 停机超时后重新启动：丢弃历史旧时间戳，重新开始积累队列 */
+            st->last_period_us = 0U;
+            st->ring_head      = 0U;
+            st->ring_count     = 0U;
+        } else {
+            st->last_period_us = period_us;
+        }
     } else {
         st->has_captured = 1U;
     }
+
+    st->total_pulses++;
     st->last_cap_us = cap_us;
 
-    if (st->win_pulses == 0U) {
-        st->win_first_us = cap_us;
+    st->cap_ring[st->ring_head] = cap_us;
+    st->ring_head = (uint8_t)((st->ring_head + 1U) & SPEED_CAP_RING_MASK);
+    if (st->ring_count < SPEED_CAP_RING_SIZE) {
+        st->ring_count++;
     }
-    st->win_last_us = cap_us;
-    st->win_pulses++;
 }
 
 /**

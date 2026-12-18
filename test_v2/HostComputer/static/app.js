@@ -17,13 +17,13 @@
   };
 
   const CHANNELS = [
-    { key: "torque_nm", label: "扭矩 (N·m)", color: "#58a6ff", enabled: true },
-    { key: "speed_rpm", label: "转速 (RPM)", color: "#3fb950", enabled: true },
-    { key: "mech_power_w", label: "机械功率 (W)", color: "#d29922", enabled: true },
-    { key: "elec_power", label: "电功率 (W)", color: "#f778ba", enabled: false },
-    { key: "efficiency", label: "效率 (%)", color: "#a371f7", enabled: false },
-    { key: "elec_voltage", label: "电压 (V)", color: "#79c0ff", enabled: false },
-    { key: "elec_current", label: "电流 (A)", color: "#ffa657", enabled: false },
+    { key: "torque_nm", label: "扭矩 (N·m)", axisLabel: "扭矩N·m", side: "right", color: "#58a6ff", enabled: true },
+    { key: "speed_rpm", label: "转速 (RPM)", axisLabel: "转速RPM", side: "right", color: "#3fb950", enabled: true, decimals: 1, minSpan: 2.0 },
+    { key: "mech_power_w", label: "机械功率 (W)", axisLabel: "输出W", side: "right", color: "#d29922", enabled: true },
+    { key: "elec_power", label: "电功率 (W)", axisLabel: "电功W", side: "left", color: "#f778ba", enabled: false },
+    { key: "efficiency", label: "效率 (%)", axisLabel: "效率%", side: "right", color: "#a371f7", enabled: false },
+    { key: "elec_voltage", label: "电压 (V)", axisLabel: "电压V", side: "left", color: "#79c0ff", enabled: true },
+    { key: "elec_current", label: "电流 (A)", axisLabel: "电流A", side: "left", color: "#ffa657", enabled: true },
   ];
 
   const state = {
@@ -36,6 +36,9 @@
     timeWindowSec: 30,
     buffers: {},
     hoverIdx: -1,
+    ioDirty: false,
+    ioSyncedKey: "",
+    lastReportedIoMask: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -145,7 +148,15 @@
     $("stMode").textContent = MODE_NAMES[pt.work_mode] || `未知(${pt.work_mode})`;
     $("stCtrlSrc").textContent = pt.ctrl_source_485 ? "RS-485 本地占用" : "以太网主控";
     $("stElecType").textContent = ELEC_TYPE_NAMES[pt.elec_type] || String(pt.elec_type);
-    $("stPfFreq").textContent = `${pt.power_factor.toFixed(3)} / ${pt.elec_frequency.toFixed(2)} Hz`;
+    $("stPfFreq").textContent =
+      pt.elec_type === 2
+        ? "直流 (无 PF / 0 Hz)"
+        : `${pt.power_factor.toFixed(3)} / ${pt.elec_frequency.toFixed(2)} Hz`;
+
+    $("btnElecAc").classList.toggle("btn-primary", pt.elec_type === 1);
+    $("btnElecAc").classList.toggle("btn-secondary", pt.elec_type !== 1);
+    $("btnElecDc").classList.toggle("btn-primary", pt.elec_type === 2);
+    $("btnElecDc").classList.toggle("btn-secondary", pt.elec_type !== 2);
 
     $("valTorque").textContent = pt.torque_nm.toFixed(2);
     $("valSpeed").textContent = pt.speed_rpm.toFixed(1);
@@ -155,6 +166,19 @@
     $("valElecI").textContent = pt.elec_current.toFixed(3);
     $("valElecPwr").textContent = pt.elec_power.toFixed(1);
     $("valEff").textContent = pt.efficiency.toFixed(1);
+
+    // 同步下位机实际继电器状态 (Bit0: 主电源, Bit1: 散热风扇)
+    const reportedIoMask = (pt.io_status || 0) & 0x03;
+    const stationSwitched = state.ioSyncedKey !== state.selectedKey;
+    const ioChangedOnDevice =
+      state.lastReportedIoMask !== null && state.lastReportedIoMask !== reportedIoMask;
+    if (stationSwitched || ioChangedOnDevice || !state.ioDirty) {
+      $("ioPower").checked = !!(reportedIoMask & 1);
+      $("ioFan").checked = !!(reportedIoMask & 2);
+      state.ioDirty = false;
+      state.ioSyncedKey = state.selectedKey;
+    }
+    state.lastReportedIoMask = reportedIoMask;
 
     const banner = $("alarmBanner");
     if (pt.alarms && pt.alarms.length > 0) {
@@ -184,6 +208,58 @@
     });
   }
 
+  function formatAxisVal(v, decimals) {
+    if (decimals !== undefined) return v.toFixed(decimals);
+    const abs = Math.abs(v);
+    if (abs >= 1000) return v.toFixed(0);
+    if (abs >= 10) return v.toFixed(1);
+    return v.toFixed(2);
+  }
+
+  function drawYAxis(ctx, xAxis, pad, plotH, minV, maxV, color, side, unitLabel, decimals) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1;
+
+    const isLeft = side === "left";
+
+    // 纵轴线
+    ctx.beginPath();
+    ctx.moveTo(xAxis, pad.top);
+    ctx.lineTo(xAxis, pad.top + plotH);
+    ctx.stroke();
+
+    // 5 个刻度线与数值（上到下对应 maxV 到 minV）
+    ctx.globalAlpha = 1;
+    ctx.font = "11px monospace";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = isLeft ? "right" : "left";
+
+    const tickX = isLeft ? xAxis - 4 : xAxis + 4;
+    const textX = isLeft ? xAxis - 7 : xAxis + 7;
+
+    if (unitLabel) {
+      ctx.font = "bold 10px sans-serif";
+      ctx.fillText(unitLabel, textX, 11);
+      ctx.font = "11px monospace";
+    }
+
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.top + (plotH * i) / 4;
+      const val = maxV - ((maxV - minV) * i) / 4;
+
+      ctx.beginPath();
+      ctx.moveTo(xAxis, y);
+      ctx.lineTo(tickX, y);
+      ctx.stroke();
+
+      ctx.fillText(formatAxisVal(val, decimals), textX, y);
+    }
+    ctx.restore();
+  }
+
   function drawChart() {
     const canvas = $("waveCanvas");
     const rect = canvas.parentElement.getBoundingClientRect();
@@ -200,8 +276,17 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const pad = { left: 16, right: 16, top: 18, bottom: 26 };
-    const plotW = w - pad.left - pad.right;
+    const activeChannels = CHANNELS.filter((c) => c.enabled);
+    const axisStep = 54;
+    const leftAxes = activeChannels.filter((c) => c.side === "left").length;
+    const rightAxes = activeChannels.filter((c) => c.side === "right").length;
+    const pad = {
+      left: leftAxes > 0 ? (leftAxes - 1) * axisStep + 56 : 16,
+      right: rightAxes > 0 ? (rightAxes - 1) * axisStep + 56 : 16,
+      top: 26,
+      bottom: 26,
+    };
+    const plotW = Math.max(120, w - pad.left - pad.right);
     const plotH = h - pad.top - pad.bottom;
 
     // Grid
@@ -232,22 +317,44 @@
       return;
     }
 
-    const activeChannels = CHANNELS.filter((c) => c.enabled);
-    activeChannels.forEach((ch, idx) => {
+    let labelX = pad.left + 8;
+    let leftIdx = 0;
+    let rightIdx = 0;
+    activeChannels.forEach((ch) => {
+      const getVal = (p) =>
+        ch.decimals !== undefined ? Number(p[ch.key].toFixed(ch.decimals)) : p[ch.key];
+
       let minV = Infinity;
       let maxV = -Infinity;
       for (const p of visible) {
-        const v = p[ch.key];
+        const v = getVal(p);
         if (v < minV) minV = v;
         if (v > maxV) maxV = v;
       }
       if (minV === maxV) {
-        minV -= 1;
-        maxV += 1;
+        const half = ch.minSpan ? ch.minSpan / 2 : 1;
+        minV -= half;
+        maxV += half;
       } else {
         const margin = (maxV - minV) * 0.1;
         minV -= margin;
         maxV += margin;
+        if (ch.minSpan && maxV - minV < ch.minSpan) {
+          const mid = (minV + maxV) / 2;
+          minV = mid - ch.minSpan / 2;
+          maxV = mid + ch.minSpan / 2;
+        }
+      }
+
+      const unitLabel = ch.axisLabel || ch.label;
+      if (ch.side === "left") {
+        const xAxis = pad.left - leftIdx * axisStep;
+        drawYAxis(ctx, xAxis, pad, plotH, minV, maxV, ch.color, "left", unitLabel, ch.decimals);
+        leftIdx++;
+      } else {
+        const xAxis = pad.left + plotW + rightIdx * axisStep;
+        drawYAxis(ctx, xAxis, pad, plotH, minV, maxV, ch.color, "right", unitLabel, ch.decimals);
+        rightIdx++;
       }
 
       ctx.strokeStyle = ch.color;
@@ -255,7 +362,7 @@
       ctx.beginPath();
       visible.forEach((p, i) => {
         const x = pad.left + ((p.rx_time - minTime) / state.timeWindowSec) * plotW;
-        const norm = (p[ch.key] - minV) / (maxV - minV);
+        const norm = (getVal(p) - minV) / (maxV - minV);
         const y = pad.top + plotH - norm * plotH;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
@@ -265,15 +372,20 @@
       // Scale label
       ctx.fillStyle = ch.color;
       ctx.font = "11px monospace";
-      const lastVal = visible[visible.length - 1][ch.key];
-      ctx.fillText(`${ch.label.split(" ")[0]}: ${lastVal.toFixed(2)}`, pad.left + 8 + idx * 135, pad.top + 12);
+      const lastVal = getVal(visible[visible.length - 1]);
+      const labelDecimals = ch.decimals !== undefined ? ch.decimals : 2;
+      const labelText = `${ch.label.split(" ")[0]}: ${lastVal.toFixed(labelDecimals)}`;
+      if (labelX + ctx.measureText(labelText).width < pad.left + plotW) {
+        ctx.fillText(labelText, labelX, 14);
+        labelX += ctx.measureText(labelText).width + 18;
+      }
     });
 
     // Time axis labels
     ctx.fillStyle = "#8b949e";
     ctx.font = "11px monospace";
     ctx.fillText(`-${state.timeWindowSec}s`, pad.left, h - 8);
-    ctx.fillText("0s (Now)", w - pad.right - 52, h - 8);
+    ctx.fillText("0s (Now)", pad.left + plotW - 52, h - 8);
 
     requestAnimationFrame(drawChart);
   }
@@ -326,6 +438,12 @@
         updateUIForSelected();
         addLog(`节点上线: ${msg.station.addr}`, "ok");
       } else if (msg.type === "station_registered") {
+        for (const oldKey of msg.removed_keys || []) {
+          delete state.stations[oldKey];
+          if (state.selectedKey === oldKey) {
+            state.selectedKey = msg.station_key;
+          }
+        }
         state.stations[msg.station_key] = msg.station;
         renderStationSelect();
         updateUIForSelected();
@@ -345,6 +463,20 @@
           `ACK Cmd=0x${a.reply_cmd_id.toString(16).toUpperCase().padStart(2, "0")} Seq=${a.reply_seq} -> ${a.status_text}`,
           ok ? "ok" : "err"
         );
+      } else if (msg.type === "ota_progress") {
+        if (msg.station_key === state.selectedKey) {
+          $("otaProgress").value = msg.percent || 0;
+          $("otaStatusText").textContent = msg.message || "";
+        }
+        if (msg.stage === "done") {
+          $("btnStartOta").disabled = false;
+          addLog(`[OTA] ${msg.message}`, "ok");
+        } else if (msg.stage === "error") {
+          $("btnStartOta").disabled = false;
+          addLog(`[OTA] ${msg.message}`, "err");
+        } else if (msg.stage === "erasing") {
+          addLog(`[OTA] ${msg.message}`, "info");
+        }
       } else if (msg.type === "heartbeat_state") {
         state.hbEnabled = msg.enabled;
         $("hbLabel").textContent = state.hbEnabled ? "开启" : "关闭";
@@ -362,6 +494,9 @@
   function bindEvents() {
     $("stationSelect").addEventListener("change", (e) => {
       state.selectedKey = e.target.value;
+      state.ioDirty = false;
+      state.ioSyncedKey = "";
+      state.lastReportedIoMask = null;
       if (state.selectedKey) loadHistory(state.selectedKey);
       updateUIForSelected();
     });
@@ -451,12 +586,72 @@
       if (res) addLog(res.message, "info");
     });
 
+    const onIoCheckboxChange = () => {
+      const uiMask = ($("ioPower").checked ? 1 : 0) | ($("ioFan").checked ? 2 : 0);
+      state.ioDirty = state.lastReportedIoMask === null || uiMask !== state.lastReportedIoMask;
+    };
+    $("ioPower").addEventListener("change", onIoCheckboxChange);
+    $("ioFan").addEventListener("change", onIoCheckboxChange);
+
     $("btnApplyIo").addEventListener("click", async () => {
       const key = getSelectedKey();
       if (!key) return;
       const mask = ($("ioPower").checked ? 1 : 0) | ($("ioFan").checked ? 2 : 0);
       const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/io`, { io_mask: mask });
-      if (res) addLog(`已下发 I/O 掩码: 0x${mask.toString(16).toUpperCase()}`, "info");
+      if (res) {
+        state.ioDirty = false;
+        addLog(`已下发 I/O 掩码: 0x${mask.toString(16).toUpperCase()}`, "info");
+      }
+    });
+
+    $("btnElecAc").addEventListener("click", async () => {
+      const key = getSelectedKey();
+      if (!key) return;
+      const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/sys`, { action: 4 });
+      if (res) addLog("已下发切换交流测量 (AC) 指令", "info");
+    });
+
+    $("btnElecDc").addEventListener("click", async () => {
+      const key = getSelectedKey();
+      if (!key) return;
+      const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/sys`, { action: 5 });
+      if (res) addLog("已下发切换直流测量 (DC) 指令", "info");
+    });
+
+    $("btnStartOta").addEventListener("click", async () => {
+      const key = getSelectedKey();
+      if (!key) {
+        $("otaStatusText").textContent = "请先等待下位机节点上线";
+        return;
+      }
+      const fileInput = $("otaFile");
+      if (!fileInput.files || fileInput.files.length === 0) {
+        $("otaStatusText").textContent = "请先点击上方「选择文件」选中 .bin 固件";
+        addLog("请先选择 .bin 固件文件", "warn");
+        return;
+      }
+      const file = fileInput.files[0];
+      $("btnStartOta").disabled = true;
+      $("otaProgress").value = 0;
+      $("otaStatusText").textContent = "正在上传固件...";
+      try {
+        const resp = await fetch(`/api/stations/${encodeURIComponent(key)}/ota`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: file,
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          addLog(data.detail || "OTA 启动失败", "err");
+          $("otaStatusText").textContent = data.detail || "OTA 启动失败";
+          $("btnStartOta").disabled = false;
+        } else {
+          addLog(data.message, "info");
+        }
+      } catch (err) {
+        addLog(`OTA 请求异常: ${err.message}`, "err");
+        $("btnStartOta").disabled = false;
+      }
     });
 
     $("formPid").addEventListener("submit", async (e) => {
