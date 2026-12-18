@@ -35,7 +35,8 @@ typedef struct {
     uint8_t  rs485_slave_id;    /* Modbus RTU 站号 (1~247) */
     uint8_t  server_ip[4];      /* 上位机中心服务器 IP */
     uint16_t server_port;       /* 上位机中心服务器端口 */
-    uint16_t reserved;
+    uint8_t  elec_mode;         /* JSY-MK-1031 交直流模式 (1=AC, 2=DC, 0=默认AC) */
+    uint8_t  reserved;
     float    torque_zero_mv;    /* 扭矩传感器零点去皮 (mV) */
     float    torque_gain;       /* 扭矩标定斜率 (N.m / mV) */
     float    dac_gain;          /* DAC 校准增益 */

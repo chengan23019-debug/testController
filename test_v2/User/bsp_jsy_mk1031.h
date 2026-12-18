@@ -47,7 +47,7 @@ extern "C" {
  */
 #define JSY_MK1031_DEFAULT_ADDR        0x01U      /* 默认从机地址 */
 #define JSY_MK1031_DEFAULT_BAUD        9600U      /* 默认波特率 9600 8-N-1 (出厂默认) */
-#define JSY_MK1031_POLL_TIMEOUT_MS     80U        /* 单次轮询最大等待超时 (ms, 适配 9600bps 35字节收发) */
+#define JSY_MK1031_POLL_TIMEOUT_MS     120U       /* 单次轮询最大等待超时 (ms, 适配 9600bps 35字节收发) */
 #define JSY_MK1031_SILENCE_MS          5U         /* 帧尾静默判定时间 (ms, 9600bps 3.5字符约3.65ms) */
 
 /* Modbus 功能码 */
@@ -135,6 +135,13 @@ void jsy_mk1031_get_data(jsy_mk1031_data_t *out_data);
     \retval     bool: true 清除成功, false 失败
 */
 bool jsy_mk1031_reset_energy(uint8_t slave_addr, uint32_t timeout_ms);
+
+/*!
+    \brief      请求切换 JSY-MK-1031 交直流测量模式 (线程安全，由采集任务异步执行)
+    \param[in]  elec_type: ELEC_TYPE_AC (1) 或 ELEC_TYPE_DC (2)
+    \retval     bool: true 请求已受理, false 参数非法
+*/
+bool jsy_mk1031_request_elec_mode(uint8_t elec_type);
 
 /*!
     \brief      USART1 中断服务回调函数 (在 gd32f4xx_it.c 的 USART1_IRQHandler 中调用)

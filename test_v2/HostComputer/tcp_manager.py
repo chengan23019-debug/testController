@@ -16,14 +16,19 @@ import io
 import socket
 import threading
 import time
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from protocol import (
+    AckInfo,
     CMD_ACK,
     CMD_DATA_REPORT,
     CMD_HEARTBEAT,
+    CMD_OTA_BEGIN,
+    CMD_OTA_DATA,
+    CMD_OTA_END,
     CMD_REGISTER,
     CMD_SET_CONTROL,
     CMD_SET_IO,
@@ -33,6 +38,8 @@ from protocol import (
     FrameStreamParser,
     TelemetryPoint,
     pack_frame,
+    pack_ota_begin,
+    pack_ota_data,
     pack_set_control,
     pack_set_io,
     pack_set_pid,
@@ -85,6 +92,9 @@ class StationSession:
     latest: TelemetryPoint | None = None
     recording: bool = False
     recorded_rows: list[list[Any]] = field(default_factory=list)
+    ack_cond: threading.Condition = field(default_factory=threading.Condition)
+    last_ack: AckInfo | None = None
+    ota_running: bool = False
 
     def next_seq(self) -> int:
         self.seq = (self.seq + 1) & 0xFF
@@ -277,6 +287,108 @@ class DynoTcpManager:
     def send_sys_ctrl(self, key: str, action: int):
         return self.send_command(key, CMD_SYS_CTRL, pack_sys_ctrl(action))
 
+    def send_command_and_wait_ack(
+        self, key: str, cmd_id: int, payload: bytes, timeout: float = 3.0
+    ) -> tuple[bool, str]:
+        session = self.get_session(key)
+        if not session or not session.connected:
+            return False, "节点未连接"
+        with session.ack_cond:
+            session.last_ack = None
+            ok, msg, seq = self.send_command(key, cmd_id, payload)
+            if not ok:
+                return False, msg
+            deadline = time.monotonic() + timeout
+            while session.connected:
+                ack = session.last_ack
+                if ack and ack.reply_cmd_id == cmd_id and ack.reply_seq == seq:
+                    if ack.status_code == 0:
+                        return True, ack.status_text
+                    return False, f"下位机拒绝 (status={ack.status_code}: {ack.status_text})"
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return False, f"等待 ACK 超时 (Cmd=0x{cmd_id:02X}, Seq={seq})"
+                session.ack_cond.wait(timeout=remain)
+        return False, "节点已断开"
+
+    def start_ota(self, key: str, fw_bytes: bytes) -> tuple[bool, str]:
+        if not fw_bytes:
+            return False, "固件文件为空"
+        if len(fw_bytes) > 256 * 1024:
+            return False, f"固件过大 ({len(fw_bytes)} B > 256 KB 暂存上限)"
+        session = self.get_session(key)
+        if not session or not session.connected:
+            return False, "节点未连接"
+        if session.ota_running:
+            return False, "该节点正在进行 OTA 升级"
+        session.ota_running = True
+        t = threading.Thread(target=self._ota_worker, args=(key, fw_bytes), daemon=True)
+        t.start()
+        return True, f"已启动 OTA 上传 ({len(fw_bytes)} 字节)"
+
+    def _ota_worker(self, key: str, fw_bytes: bytes) -> None:
+        session = self.get_session(key)
+        total = len(fw_bytes)
+        crc32_val = zlib.crc32(fw_bytes) & 0xFFFFFFFF
+        chunk_size = 512
+        try:
+            self._emit({
+                "type": "ota_progress",
+                "station_key": key,
+                "percent": 0,
+                "stage": "erasing",
+                "message": f"正在擦除暂存区 ({total} B, CRC32=0x{crc32_val:08X})...",
+            })
+            ok, msg = self.send_command_and_wait_ack(
+                key, CMD_OTA_BEGIN, pack_ota_begin(total, crc32_val), timeout=6.0
+            )
+            if not ok:
+                raise RuntimeError(f"OTA_BEGIN 失败: {msg}")
+
+            offset = 0
+            last_pct = -1
+            while offset < total:
+                chunk = fw_bytes[offset : offset + chunk_size]
+                ok, msg = self.send_command_and_wait_ack(
+                    key, CMD_OTA_DATA, pack_ota_data(offset, chunk), timeout=3.0
+                )
+                if not ok:
+                    raise RuntimeError(f"OTA_DATA @0x{offset:X} 失败: {msg}")
+                offset += len(chunk)
+                pct = int((offset * 100) / total)
+                if pct != last_pct and (pct % 2 == 0 or offset >= total):
+                    last_pct = pct
+                    self._emit({
+                        "type": "ota_progress",
+                        "station_key": key,
+                        "percent": pct,
+                        "stage": "uploading",
+                        "message": f"正在传输固件 {offset}/{total} 字节 ({pct}%)...",
+                    })
+
+            ok, msg = self.send_command_and_wait_ack(key, CMD_OTA_END, b"", timeout=6.0)
+            if not ok:
+                raise RuntimeError(f"OTA_END 校验失败: {msg}")
+
+            self._emit({
+                "type": "ota_progress",
+                "station_key": key,
+                "percent": 100,
+                "stage": "done",
+                "message": "校验成功！下位机正在重启并由 Bootloader 更新固件...",
+            })
+        except Exception as exc:
+            self._emit({
+                "type": "ota_progress",
+                "station_key": key,
+                "percent": 0,
+                "stage": "error",
+                "message": str(exc),
+            })
+        finally:
+            if session:
+                session.ota_running = False
+
     def _emit(self, event: dict[str, Any]) -> None:
         if self._on_event:
             self._on_event(event)
@@ -369,10 +481,31 @@ class DynoTcpManager:
                 session.station_id = reg.station_id
                 session.uid = reg.uid
                 session.fw_version = reg.fw_version
+
+                removed_keys: list[str] = []
+                with self._sessions_lock:
+                    for other_key, other in list(self._sessions.items()):
+                        if other_key == session.key:
+                            continue
+                        same_device = (
+                            (reg.uid and other.uid == reg.uid)
+                            or (not reg.uid and other.station_id == reg.station_id)
+                        )
+                        if same_device and (not other.connected or other.addr[0] == session.addr[0]):
+                            if other.connected:
+                                other.connected = False
+                                try:
+                                    other.sock.close()
+                                except OSError:
+                                    pass
+                            del self._sessions[other_key]
+                            removed_keys.append(other_key)
+
                 self._emit(
                     {
                         "type": "station_registered",
                         "station_key": session.key,
+                        "removed_keys": removed_keys,
                         "register": reg.to_dict(),
                         "station": session.summary(),
                     }
@@ -410,6 +543,9 @@ class DynoTcpManager:
         elif cmd_id == CMD_ACK:
             ack = parse_ack_payload(payload)
             if ack:
+                with session.ack_cond:
+                    session.last_ack = ack
+                    session.ack_cond.notify_all()
                 self._emit(
                     {
                         "type": "ack",

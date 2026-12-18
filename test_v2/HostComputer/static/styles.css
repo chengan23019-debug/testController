@@ -290,18 +290,22 @@ body {
   color: var(--muted);
 }
 
-/* Workspace */
-.workspace {
+/* Middle Controls Layer */
+.mid-controls {
   display: grid;
-  grid-template-columns: minmax(0, 1.85fr) minmax(330px, 1fr);
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
   gap: 14px;
-  align-items: start;
+  align-items: stretch;
 }
 
 @media (max-width: 1100px) {
-  .workspace {
+  .mid-controls {
     grid-template-columns: 1fr;
   }
+}
+
+.chart-panel {
+  width: 100%;
 }
 
 .panel {
@@ -374,7 +378,7 @@ body {
 .canvas-wrap {
   position: relative;
   width: 100%;
-  height: 430px;
+  height: clamp(440px, 56vh, 680px);
   background: #090d13;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -523,8 +527,15 @@ body {
 }
 
 /* Logs */
+.log-panel {
+  display: flex;
+  flex-direction: column;
+}
+
 .log-list {
-  height: 195px;
+  flex: 1;
+  min-height: 220px;
+  max-height: 420px;
   overflow-y: auto;
   background: #090d13;
   border: 1px solid var(--border);

@@ -13,7 +13,7 @@ from typing import Callable
 
 HEADER_BYTE0 = 0xAA
 HEADER_BYTE1 = 0x55
-MAX_PAYLOAD_LEN = 512
+MAX_PAYLOAD_LEN = 1024
 
 CMD_HEARTBEAT = 0x01
 CMD_DATA_REPORT = 0x02
@@ -23,6 +23,9 @@ CMD_SET_IO = 0x11
 CMD_SET_PID = 0x12
 CMD_SET_SAFETY = 0x13
 CMD_SYS_CTRL = 0x14
+CMD_OTA_BEGIN = 0x20
+CMD_OTA_DATA = 0x21
+CMD_OTA_END = 0x22
 CMD_ACK = 0x80
 
 MODE_NAMES = {
@@ -159,6 +162,14 @@ def pack_set_safety(
 
 def pack_sys_ctrl(action: int) -> bytes:
     return struct.pack("<B", action & 0xFF)
+
+
+def pack_ota_begin(total_size: int, crc32_val: int) -> bytes:
+    return struct.pack("<II", total_size, crc32_val & 0xFFFFFFFF)
+
+
+def pack_ota_data(offset: int, chunk: bytes) -> bytes:
+    return struct.pack("<I", offset) + chunk
 
 
 def parse_register_payload(payload: bytes) -> RegisterInfo | None:

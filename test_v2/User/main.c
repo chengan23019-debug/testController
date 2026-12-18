@@ -54,6 +54,7 @@
 #include "app_safety_monitor.h"
 #include "app_protocol_binary.h"
 #include "app_protocol_modbus.h"
+#include "app_ota.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -99,6 +100,7 @@ static void app_task_network(void *pvParameters)
         }
 
         /* 4. 自适应 FreeRTOS 任务调度 */
+        app_ota_poll_reboot();
         if (tcp_client_is_burst_mode()) {
             vTaskDelay(pdMS_TO_TICKS(1));
         } else {
@@ -132,6 +134,7 @@ static void app_task_led(void *pvParameters)
 */
 int main(void)
 {
+    nvic_vector_table_set(NVIC_VECTTAB_FLASH, OTA_APP_ADDR - 0x08000000U);
     nvic_priority_group_set(NVIC_PRIGROUP_PRE4_SUB0);
     systick_config();
     usart_debug_init(115200);
@@ -139,6 +142,7 @@ int main(void)
     printf("\r\n=== GD32F470 Dynamometer Control System Initializing ===\r\n");
 
     /* 0. Load Flash Persistent Configuration & Initialize Safety I/O */
+    app_ota_init();
     bsp_flash_cfg_init();
     bsp_io_init();
 

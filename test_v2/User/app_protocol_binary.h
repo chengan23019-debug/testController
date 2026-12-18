@@ -32,12 +32,17 @@ extern "C" {
 #define CMD_SET_PID               0x12U  /* PC -> MCU: 动态下发指定环路 PID 参数 */
 #define CMD_SET_SAFETY            0x13U  /* PC -> MCU: 下发安全红线与心跳超时 */
 #define CMD_SYS_CTRL              0x14U  /* PC -> MCU: 1=软件急停, 2=清故障锁, 3=扭矩去皮 */
+#define CMD_OTA_BEGIN             0x20U  /* PC -> MCU: 开始以太网 OTA (total_size, crc32) */
+#define CMD_OTA_DATA              0x21U  /* PC -> MCU: 固件分片数据 (offset, data[N]) */
+#define CMD_OTA_END               0x22U  /* PC -> MCU: 结束 OTA 并校验重启 */
 #define CMD_ACK                   0x80U  /* MCU -> PC: 通用指令应答 */
 
 /* CMD_SYS_CTRL 动作枚举 */
 #define SYS_CTRL_ESTOP            1U
 #define SYS_CTRL_CLEAR_FAULT      2U
 #define SYS_CTRL_TARE_TORQUE      3U
+#define SYS_CTRL_SET_ELEC_AC      4U
+#define SYS_CTRL_SET_ELEC_DC      5U
 /* [TEMP DEV] 临时开发调试动作: 强制 50Hz 上报开关 (后续移除) */
 #define SYS_CTRL_DEV_FORCE_50HZ_ON   10U
 #define SYS_CTRL_DEV_FORCE_50HZ_OFF  11U
@@ -96,6 +101,12 @@ typedef struct {
     uint8_t  action;
 } proto_sys_ctrl_payload_t;
 
+/* OTA 开始载荷 (Cmd 0x20, 8 Bytes) */
+typedef struct {
+    uint32_t total_size;
+    uint32_t crc32;
+} proto_ota_begin_payload_t;
+
 /* 通用应答载荷 (Cmd 0x80, 3 Bytes) */
 typedef struct {
     uint8_t  reply_cmd_id;
@@ -122,7 +133,7 @@ typedef struct {
     uint16_t rx_len;
     uint16_t rx_cnt;
     uint16_t rx_crc;
-    uint8_t  payload_buf[256];
+    uint8_t  payload_buf[544];
 } proto_bin_parser_t;
 
 void proto_bin_parser_init(proto_bin_parser_t *parser);

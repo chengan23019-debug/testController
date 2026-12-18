@@ -5,6 +5,7 @@
 */
 
 #include "bsp_jsy_mk1031.h"
+#include "bsp_flash_cfg.h"
 #include "app_dyno_global.h"
 #include "app_dyno_control.h"
 #include <string.h>
@@ -24,6 +25,9 @@ static jsy_mk1031_data_t sg_jsy_data;
 static uint8_t           sg_consecutive_timeouts = 0;
 static uint32_t          sg_active_baud = JSY_MK1031_DEFAULT_BAUD;
 static dyno_pid_state_t  sg_pin_outer_pid;
+static volatile uint8_t  sg_manual_elec_mode = (uint8_t)ELEC_TYPE_AC;
+static volatile uint8_t  sg_hw_elec_mode = 0U; /* 0=未知, 1=AC(0x01), 2=DC(0x02) */
+static volatile bool     sg_hw_switch_pending = false;
 
 /* 
  * ============================================================================
@@ -89,11 +93,21 @@ void bsp_jsy_mk1031_init(uint32_t baudrate)
     sg_active_baud = (baudrate > 0U) ? baudrate : JSY_MK1031_DEFAULT_BAUD;
     jsy_uart_hw_init(sg_active_baud);
 
-    /* 6. 初始化测量缓存 */
+    /* 6. 初始化测量缓存，并从片内 Flash 读取上次关机保存的交直流模式 */
     memset(&sg_jsy_data, 0, sizeof(sg_jsy_data));
     sg_jsy_data.is_online = false;
     sg_consecutive_timeouts = 0;
     dyno_pid_reset(&sg_pin_outer_pid);
+
+    {
+        uint8_t saved_mode = bsp_flash_cfg_get()->elec_mode;
+        if (saved_mode == (uint8_t)ELEC_TYPE_AC || saved_mode == (uint8_t)ELEC_TYPE_DC) {
+            sg_manual_elec_mode = saved_mode;
+        } else {
+            sg_manual_elec_mode = (uint8_t)ELEC_TYPE_AC;
+        }
+        sg_hw_switch_pending = true; /* 上电自动校验模块硬件模式并与持久化配置对齐 */
+    }
 }
 
 /* 
@@ -222,7 +236,7 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
         }
     }
 
-    /* 5. 超时处理与 UART EMI 自愈 */
+    /* 5. 超时/残帧/校验失败统一自愈辅助 */
     if (sg_rx_len < 5) {
         bool need_uart_reset = false;
         taskENTER_CRITICAL();
@@ -244,6 +258,13 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
 
     /* 6. 校验地址与功能码 */
     if (sg_rx_buf[0] != slave_addr || sg_rx_buf[1] != MODBUS_FC_READ_HOLDING_REGS) {
+        taskENTER_CRITICAL();
+        sg_consecutive_timeouts++;
+        if (sg_consecutive_timeouts >= 5U) {
+            sg_jsy_data.is_online = false;
+            sg_consecutive_timeouts = 0U;
+        }
+        taskEXIT_CRITICAL();
         return false;
     }
 
@@ -251,6 +272,14 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
     expected_data_len = sg_rx_buf[2];
     expected_total_len = (uint16_t)expected_data_len + 5U; /* 站号(1) + 功能码(1) + 字节数(1) + 数据(N) + CRC(2) */
     if (sg_rx_len < expected_total_len) {
+        taskENTER_CRITICAL();
+        sg_jsy_data.timeout_count++;
+        sg_consecutive_timeouts++;
+        if (sg_consecutive_timeouts >= 5U) {
+            sg_jsy_data.is_online = false;
+            sg_consecutive_timeouts = 0U;
+        }
+        taskEXIT_CRITICAL();
         return false;
     }
 
@@ -259,6 +288,11 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
     if (calc_crc != rx_crc) {
         taskENTER_CRITICAL();
         sg_jsy_data.crc_error_count++;
+        sg_consecutive_timeouts++;
+        if (sg_consecutive_timeouts >= 5U) {
+            sg_jsy_data.is_online = false;
+            sg_consecutive_timeouts = 0U;
+        }
         taskEXIT_CRITICAL();
         return false;
     }
@@ -279,8 +313,8 @@ bool jsy_mk1031_poll_sync(uint8_t slave_addr, uint32_t timeout_ms)
 
     sg_jsy_data.voltage         = (float)raw_u / 100.0f;           /* 0.01V 分辨率 */
     sg_jsy_data.current         = (float)raw_i / 10000.0f;         /* 0.0001A 分辨率 */
-    sg_jsy_data.active_power_kw = (float)raw_p / 10000.0f;         /* 0.0001kW 分辨率 */
-    sg_jsy_data.active_power    = sg_jsy_data.active_power_kw * 1000.0f; /* 换算为 W */
+    sg_jsy_data.active_power    = (float)raw_p / 10000.0f;         /* 0.0001W 分辨率，单位 W */
+    sg_jsy_data.active_power_kw = sg_jsy_data.active_power / 1000.0f; /* 换算为 kW */
     sg_jsy_data.active_energy   = (float)raw_e / 100.0f;           /* 0.01kWh 分辨率 */
     sg_jsy_data.power_factor    = (float)raw_pf / 1000.0f;         /* 0.001 分辨率 */
     sg_jsy_data.frequency       = (float)raw_f / 100.0f;           /* 0.01Hz 分辨率 */
@@ -313,6 +347,175 @@ void jsy_mk1031_get_data(jsy_mk1031_data_t *out_data)
     taskEXIT_CRITICAL();
 }
 
+static void jsy_wait_modbus_rx(uint16_t expected_len, uint32_t timeout_ms)
+{
+    uint32_t wait_ticks;
+    uint16_t last_len = 0U;
+    uint32_t silence_ticks = 0U;
+
+    wait_ticks = timeout_ms;
+    while (wait_ticks > 0U) {
+        if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        } else {
+            volatile uint32_t wait_cnt = 20000U;
+            while (wait_cnt--) { __NOP(); }
+        }
+        wait_ticks--;
+
+        if (sg_rx_len > 0U) {
+            if (sg_rx_len == last_len) {
+                silence_ticks++;
+                if (silence_ticks >= JSY_MK1031_SILENCE_MS && sg_rx_len >= 5U) {
+                    break;
+                }
+            } else {
+                last_len = sg_rx_len;
+                silence_ticks = 0U;
+                if (sg_rx_len >= expected_len) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static bool jsy_read_hw_elec_mode(uint8_t slave_addr, uint32_t timeout_ms, uint8_t *out_mode)
+{
+    uint8_t tx_buf[8];
+    uint16_t tx_crc;
+    uint16_t rx_crc, calc_crc;
+
+    if (out_mode == NULL) {
+        return false;
+    }
+
+    tx_buf[0] = slave_addr;
+    tx_buf[1] = MODBUS_FC_READ_HOLDING_REGS;
+    tx_buf[2] = (uint8_t)(JSY_REG_MODEL_2 >> 8);
+    tx_buf[3] = (uint8_t)(JSY_REG_MODEL_2 & 0xFFU);
+    tx_buf[4] = 0x00U;
+    tx_buf[5] = 0x01U;
+    tx_crc = jsy_mk1031_calc_crc16(tx_buf, 6U);
+    tx_buf[6] = (uint8_t)(tx_crc & 0xFFU);
+    tx_buf[7] = (uint8_t)((tx_crc >> 8) & 0xFFU);
+
+    sg_rx_len = 0U;
+    jsy_usart_send_bytes(tx_buf, 8U);
+    jsy_wait_modbus_rx(7U, timeout_ms);
+
+    if (sg_rx_len < 7U) {
+        return false;
+    }
+    if (sg_rx_buf[0] != slave_addr || sg_rx_buf[1] != MODBUS_FC_READ_HOLDING_REGS || sg_rx_buf[2] != 2U) {
+        return false;
+    }
+
+    calc_crc = jsy_mk1031_calc_crc16(sg_rx_buf, 5U);
+    rx_crc = ((uint16_t)sg_rx_buf[6] << 8) | sg_rx_buf[5];
+    if (calc_crc != rx_crc) {
+        return false;
+    }
+
+    *out_mode = sg_rx_buf[3];
+    return true;
+}
+
+static bool jsy_read_hw_info(uint8_t slave_addr, uint32_t timeout_ms, uint16_t *out_model1, uint16_t *out_model2)
+{
+    uint8_t tx_buf[8];
+    uint16_t tx_crc;
+    uint16_t rx_crc, calc_crc;
+
+    tx_buf[0] = slave_addr;
+    tx_buf[1] = MODBUS_FC_READ_HOLDING_REGS;
+    tx_buf[2] = (uint8_t)(JSY_REG_MODEL_1 >> 8);
+    tx_buf[3] = (uint8_t)(JSY_REG_MODEL_1 & 0xFFU);
+    tx_buf[4] = 0x00U;
+    tx_buf[5] = 0x02U;
+    tx_crc = jsy_mk1031_calc_crc16(tx_buf, 6U);
+    tx_buf[6] = (uint8_t)(tx_crc & 0xFFU);
+    tx_buf[7] = (uint8_t)((tx_crc >> 8) & 0xFFU);
+
+    sg_rx_len = 0U;
+    jsy_usart_send_bytes(tx_buf, 8U);
+    jsy_wait_modbus_rx(9U, timeout_ms);
+
+    if (sg_rx_len < 9U) {
+        return false;
+    }
+    if (sg_rx_buf[0] != slave_addr || sg_rx_buf[1] != MODBUS_FC_READ_HOLDING_REGS || sg_rx_buf[2] != 4U) {
+        return false;
+    }
+
+    calc_crc = jsy_mk1031_calc_crc16(sg_rx_buf, 7U);
+    rx_crc = ((uint16_t)sg_rx_buf[8] << 8) | sg_rx_buf[7];
+    if (calc_crc != rx_crc) {
+        return false;
+    }
+
+    if (out_model1 != NULL) {
+        *out_model1 = ((uint16_t)sg_rx_buf[3] << 8) | sg_rx_buf[4];
+    }
+    if (out_model2 != NULL) {
+        *out_model2 = ((uint16_t)sg_rx_buf[5] << 8) | sg_rx_buf[6];
+    }
+    return true;
+}
+
+static bool jsy_send_hw_sig_src_switch(uint8_t slave_addr, uint16_t reg_val, uint32_t timeout_ms)
+{
+    uint8_t tx_buf[11];
+    uint16_t tx_crc;
+    uint16_t rx_crc, calc_crc;
+
+    /* 功能码 0x10 写 0x0005 = reg_val (手册标准为 0x0001; 部分固件兼容 0x0002) */
+    tx_buf[0]  = slave_addr;
+    tx_buf[1]  = MODBUS_FC_WRITE_MULTIPLE_REGS;
+    tx_buf[2]  = (uint8_t)(JSY_REG_SIG_SRC_CFG >> 8);
+    tx_buf[3]  = (uint8_t)(JSY_REG_SIG_SRC_CFG & 0xFFU);
+    tx_buf[4]  = 0x00U;
+    tx_buf[5]  = 0x01U;
+    tx_buf[6]  = 0x02U;
+    tx_buf[7]  = (uint8_t)((reg_val >> 8) & 0xFFU);
+    tx_buf[8]  = (uint8_t)(reg_val & 0xFFU);
+    tx_crc = jsy_mk1031_calc_crc16(tx_buf, 9U);
+    tx_buf[9]  = (uint8_t)(tx_crc & 0xFFU);
+    tx_buf[10] = (uint8_t)((tx_crc >> 8) & 0xFFU);
+
+    sg_rx_len = 0U;
+    jsy_usart_send_bytes(tx_buf, 11U);
+    jsy_wait_modbus_rx(8U, timeout_ms);
+
+    if (sg_rx_len < 8U) {
+        return false;
+    }
+    if (sg_rx_buf[0] != slave_addr || sg_rx_buf[1] != MODBUS_FC_WRITE_MULTIPLE_REGS) {
+        return false;
+    }
+
+    calc_crc = jsy_mk1031_calc_crc16(sg_rx_buf, 6U);
+    rx_crc = ((uint16_t)sg_rx_buf[7] << 8) | sg_rx_buf[6];
+    return (calc_crc == rx_crc);
+}
+
+bool jsy_mk1031_request_elec_mode(uint8_t elec_type)
+{
+    if (elec_type != (uint8_t)ELEC_TYPE_AC && elec_type != (uint8_t)ELEC_TYPE_DC) {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    sg_manual_elec_mode = elec_type;
+    sg_hw_switch_pending = true;
+    taskEXIT_CRITICAL();
+
+    printf("[JSY] Manual elec_mode = %u (%s), trigger HW 0x0005\r\n",
+           (unsigned int)elec_type,
+           (elec_type == (uint8_t)ELEC_TYPE_DC) ? "DC" : "AC");
+    return true;
+}
+
 /* 
  * ============================================================================
  * Task_ElecSensor: 10Hz (100ms) 电参采集、效率计算与恒输入功率外环 PID
@@ -328,15 +531,128 @@ void app_task_jsy_mk1031(void *pvParameters)
     dyno_pid_config_t pin_cfg;
     uint32_t last_mode_seq = 0U;
     uint8_t elec_type;
+    bool do_hw_switch;
+    float elec_p;
+    float pf;
+    float freq;
     float eff;
     float t_ref;
+    uint32_t dbg_cnt = 0U;
 
     (void)pvParameters;
 
     last_wake_tick = xTaskGetTickCount();
 
+    /* 上电先读取一次模块 0x0001 寄存器，同步模块真实硬件模式 (避免默认 AC 与模块实际 DC 错位) */
+    {
+        uint8_t init_hw_mode = 0U;
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (jsy_read_hw_elec_mode(slave_addr, 200U, &init_hw_mode) &&
+            (init_hw_mode == (uint8_t)ELEC_TYPE_AC || init_hw_mode == (uint8_t)ELEC_TYPE_DC)) {
+            taskENTER_CRITICAL();
+            sg_hw_elec_mode = init_hw_mode;
+            if (!sg_hw_switch_pending) {
+                sg_manual_elec_mode = init_hw_mode;
+            }
+            taskEXIT_CRITICAL();
+            printf("[JSY] Init HW 0x0001 = 0x%02X (%s)\r\n",
+                   (unsigned int)init_hw_mode,
+                   (init_hw_mode == (uint8_t)ELEC_TYPE_DC) ? "DC" : "AC");
+        }
+    }
+
     for (;;) {
-        /* 19200bps 下单帧收发约 25ms, 最大等待 50ms */
+        uint8_t target_mode;
+        taskENTER_CRITICAL();
+        do_hw_switch = sg_hw_switch_pending;
+        sg_hw_switch_pending = false;
+        target_mode = sg_manual_elec_mode;
+        taskEXIT_CRITICAL();
+
+        if (do_hw_switch) {
+            uint8_t hw_mode = 0U;
+            uint16_t model1 = 0U;
+            uint16_t model2 = 0U;
+            uint8_t retry;
+            bool read_ok;
+            bool ok10;
+
+            vTaskDelay(pdMS_TO_TICKS(50));
+
+            /* 1. 先读 0x0000 & 0x0001 确认模块型号、固件版本与当前真实硬件模式 */
+            read_ok = jsy_read_hw_info(slave_addr, 200U, &model1, &model2);
+            if (read_ok) {
+                hw_mode = (uint8_t)(model2 >> 8);
+                if (hw_mode == (uint8_t)ELEC_TYPE_AC || hw_mode == (uint8_t)ELEC_TYPE_DC) {
+                    sg_hw_elec_mode = hw_mode;
+                }
+            }
+            printf("[JSY] Pre-switch ok=%u model1=0x%04X model2=0x%04X (mode=0x%02X ver=0x%02X) target=%u (%s)\r\n",
+                   (unsigned int)read_ok,
+                   (unsigned int)model1,
+                   (unsigned int)model2,
+                   (unsigned int)hw_mode,
+                   (unsigned int)(model2 & 0xFFU),
+                   (unsigned int)target_mode,
+                   (target_mode == (uint8_t)ELEC_TYPE_DC) ? "DC" : "AC");
+
+            if (!read_ok || hw_mode != target_mode) {
+                /* 2. 实测 ver=0x05 固件: 0x0005 写 0x0001=AC, 0x0002=DC */
+                uint16_t switch_val = (target_mode == (uint8_t)ELEC_TYPE_DC) ? 0x0002U : 0x0001U;
+                ok10 = jsy_send_hw_sig_src_switch(slave_addr, switch_val, 400U);
+                printf("[JSY] HW switch FC10 0x0005=0x%04X ok=%u rx_len=%u\r\n",
+                       (unsigned int)switch_val, (unsigned int)ok10, (unsigned int)sg_rx_len);
+
+                /* 3. 等待模块重启 (~1s) 并校验 0x0001 确实切换到目标模式 */
+                for (retry = 0U; retry < 8U; retry++) {
+                    vTaskDelay(pdMS_TO_TICKS(250));
+                    if (jsy_read_hw_elec_mode(slave_addr, 200U, &hw_mode)) {
+                        if (hw_mode == (uint8_t)ELEC_TYPE_AC || hw_mode == (uint8_t)ELEC_TYPE_DC) {
+                            sg_hw_elec_mode = hw_mode;
+                        }
+                        printf("[JSY] HW 0x0001 after switch (try %u): 0x%02X (%s)\r\n",
+                               (unsigned int)(retry + 1U),
+                               (unsigned int)hw_mode,
+                               (hw_mode == (uint8_t)ELEC_TYPE_DC) ? "DC" :
+                               ((hw_mode == (uint8_t)ELEC_TYPE_AC) ? "AC" : "UNKNOWN"));
+                        if (hw_mode == target_mode) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            /* 4. 将用户目标模式持久化到片内 Flash (仅在值变化时写入，避免磨损 Flash) */
+            if (bsp_flash_cfg_get()->elec_mode != target_mode) {
+                dyno_persist_cfg_t cfg;
+                memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
+                cfg.elec_mode = target_mode;
+                if (bsp_flash_cfg_update(&cfg, true)) {
+                    printf("[JSY] Saved elec_mode=%u (%s) to Flash\r\n",
+                           (unsigned int)target_mode,
+                           (target_mode == (uint8_t)ELEC_TYPE_DC) ? "DC" : "AC");
+                } else {
+                    printf("[JSY] WARN: Failed to save elec_mode=%u to Flash\r\n",
+                           (unsigned int)target_mode);
+                }
+            }
+            last_wake_tick = xTaskGetTickCount();
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+
+        /* 若上电时模块尚未就绪导致 sg_hw_elec_mode 未知，模块上线后补读一次 0x0001 */
+        if (sg_hw_elec_mode == 0U && sg_jsy_data.is_online) {
+            uint8_t sync_mode = 0U;
+            if (jsy_read_hw_elec_mode(slave_addr, 200U, &sync_mode) &&
+                (sync_mode == (uint8_t)ELEC_TYPE_AC || sync_mode == (uint8_t)ELEC_TYPE_DC)) {
+                sg_hw_elec_mode = sync_mode;
+                printf("[JSY] Synced HW 0x0001 = 0x%02X (%s)\r\n",
+                       (unsigned int)sync_mode,
+                       (sync_mode == (uint8_t)ELEC_TYPE_DC) ? "DC" : "AC");
+            }
+        }
+
+        /* 9600bps 下单帧收发约 40~50ms, 最大等待 JSY_MK1031_POLL_TIMEOUT_MS */
         (void)jsy_mk1031_poll_sync(slave_addr, JSY_MK1031_POLL_TIMEOUT_MS);
         jsy_mk1031_get_data(&cur_data);
 
@@ -344,9 +660,25 @@ void app_task_jsy_mk1031(void *pvParameters)
         app_dyno_get_ctrl_ctx(&ctx);
 
         if (cur_data.is_online) {
-            elec_type = (cur_data.frequency > 1.0f) ? (uint8_t)ELEC_TYPE_AC : (uint8_t)ELEC_TYPE_DC;
-            if (cur_data.active_power > 1.0f && snap.mech_power_w > 0.0f) {
-                eff = (snap.mech_power_w / cur_data.active_power) * 100.0f;
+            /* 优先上报模块 0x0001 真实硬件模式，避免“上位机显示 DC 但硬件仍在 AC”的假象 */
+            if (sg_hw_elec_mode == (uint8_t)ELEC_TYPE_AC || sg_hw_elec_mode == (uint8_t)ELEC_TYPE_DC) {
+                elec_type = sg_hw_elec_mode;
+            } else {
+                elec_type = sg_manual_elec_mode;
+            }
+            elec_p = cur_data.active_power;
+            if (elec_type == (uint8_t)ELEC_TYPE_DC) {
+                if (elec_p <= 0.001f) {
+                    elec_p = cur_data.voltage * cur_data.current;
+                }
+                pf = 0.0f;
+                freq = 0.0f;
+            } else {
+                pf = cur_data.power_factor;
+                freq = cur_data.frequency;
+            }
+            if (elec_p > 1.0f && snap.mech_power_w > 0.0f) {
+                eff = (snap.mech_power_w / elec_p) * 100.0f;
                 if (eff > 100.0f) {
                     eff = 100.0f;
                 }
@@ -356,12 +688,26 @@ void app_task_jsy_mk1031(void *pvParameters)
             app_dyno_update_elec(elec_type,
                                  cur_data.voltage,
                                  cur_data.current,
-                                 cur_data.active_power,
-                                 cur_data.power_factor,
-                                 cur_data.frequency,
+                                 elec_p,
+                                 pf,
+                                 freq,
                                  eff);
         } else {
             app_dyno_update_elec((uint8_t)ELEC_TYPE_OFFLINE, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        if (++dbg_cnt >= 30U) {
+            dbg_cnt = 0U;
+            printf("[JSY] online=%u hw_mode=0x%02X U=%.2fV I=%.4fA P=%.2fW F=%.2fHz (ok=%u to=%u crc=%u)\r\n",
+                   (unsigned int)cur_data.is_online,
+                   (unsigned int)sg_hw_elec_mode,
+                   cur_data.voltage,
+                   cur_data.current,
+                   cur_data.active_power,
+                   cur_data.frequency,
+                   (unsigned int)cur_data.rx_success_count,
+                   (unsigned int)cur_data.timeout_count,
+                   (unsigned int)cur_data.crc_error_count);
         }
 
         /* 恒输入功率 (MODE_CONST_PIN) 10Hz 串级外环 PID */
@@ -372,7 +718,7 @@ void app_task_jsy_mk1031(void *pvParameters)
             }
             app_dyno_get_pid_config(DYNO_PID_LOOP_PIN_OUTER, &pin_cfg);
             t_ref = dyno_pid_compute(&sg_pin_outer_pid, &pin_cfg,
-                                     ctx.target_value - cur_data.active_power, 0.1f);
+                                     ctx.target_value - elec_p, 0.1f);
             app_dyno_set_pin_target_torque(t_ref);
         } else {
             last_mode_seq = ctx.mode_change_seq;

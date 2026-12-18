@@ -66,6 +66,8 @@ static void load_default_cfg(dyno_persist_cfg_t *cfg)
     cfg->server_ip[2]   = TCP_CLIENT_DEFAULT_SERVER_IP2;
     cfg->server_ip[3]   = TCP_CLIENT_DEFAULT_SERVER_IP3;
     cfg->server_port    = TCP_CLIENT_DEFAULT_SERVER_PORT;
+    cfg->elec_mode      = 1U;   /* 默认交流模式 (ELEC_TYPE_AC) */
+    cfg->reserved       = 0U;
     cfg->torque_zero_mv = 0.0f;
     cfg->torque_gain    = 1.0f;
     cfg->dac_gain       = 1.0f;

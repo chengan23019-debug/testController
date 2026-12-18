@@ -10,7 +10,7 @@ extern "C" {
 
 /* 测速码盘默认每转脉冲数 PPR (Pulses Per Revolution) */
 #ifndef SPEED_PULSE_PPR
-#define SPEED_PULSE_PPR         60U
+#define SPEED_PULSE_PPR         10U
 #endif
 
 /* 定时器引脚映射 (Input1: PA15 -> TIMER1_CH0, Input2: PA3 -> TIMER1_CH3) */

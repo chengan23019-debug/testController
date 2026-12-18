@@ -409,6 +409,11 @@ static void mdns_handle_response(const uint8_t *pkt, uint16_t pkt_len,
         }
     }
 
+    /* Do not switch server IP while an active TCP connection is already up */
+    if (tcp_client_is_connected()) {
+        return;
+    }
+
     /* Match resolved SRV target (or MDNS_HOST_HOSTNAME) with A record */
     if (a_count > 0U) {
         const char *target_host = has_srv ? srv_target : MDNS_HOST_HOSTNAME;
@@ -416,6 +421,18 @@ static void mdns_handle_response(const uint8_t *pkt, uint16_t pkt_len,
 
         for (i = 0U; i < a_count; i++) {
             if (mdns_str_ieq(a_cache[i].name, target_host)) {
+                struct ip_addr cand_ip;
+                IP4_ADDR(&cand_ip, a_cache[i].ip[0], a_cache[i].ip[1],
+                         a_cache[i].ip[2], a_cache[i].ip[3]);
+
+                /* Ignore addresses on a different subnet (e.g. PC virtual/other NICs) */
+                if (g_netif.ip_addr.addr != 0U && g_netif.netmask.addr != 0U) {
+                    if ((cand_ip.addr & g_netif.netmask.addr) !=
+                        (g_netif.ip_addr.addr & g_netif.netmask.addr)) {
+                        continue;
+                    }
+                }
+
                 sg_host_discovered = true;
                 tcp_client_set_server(a_cache[i].ip[0], a_cache[i].ip[1],
                                       a_cache[i].ip[2], a_cache[i].ip[3], target_port);

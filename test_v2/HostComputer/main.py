@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -61,7 +61,7 @@ class SafetyRequest(BaseModel):
 
 
 class SysCtrlRequest(BaseModel):
-    action: int = Field(ge=1, le=11)  # 1~3 标准动作; 10/11 [TEMP DEV] 强制50Hz开关
+    action: int = Field(ge=1, le=11)  # 1=急停, 2=清故障, 3=去皮, 4=交流测量, 5=直流测量; 10/11 [TEMP DEV] 强制50Hz开关
 
 
 class HeartbeatRequest(BaseModel):
@@ -220,6 +220,15 @@ async def post_safety(key: str, req: SafetyRequest):
 async def post_sys(key: str, req: SysCtrlRequest):
     ok, msg, seq = tcp_manager.send_sys_ctrl(key, req.action)
     return _handle_cmd_result(ok, msg, seq)
+
+
+@app.post("/api/stations/{key}/ota")
+async def post_ota(key: str, request: Request):
+    fw_bytes = await request.body()
+    ok, msg = tcp_manager.start_ota(key, fw_bytes)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg, "size": len(fw_bytes)}
 
 
 @app.post("/api/stations/{key}/record/start")

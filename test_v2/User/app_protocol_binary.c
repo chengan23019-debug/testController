@@ -9,11 +9,12 @@
 #include "bsp_io.h"
 #include "bsp_cs1237.h"
 #include "bsp_flash_cfg.h"
+#include "bsp_jsy_mk1031.h"
+#include "app_ota.h"
 #include <string.h>
 
-uint16_t proto_bin_calc_crc16(const uint8_t *buffer, uint32_t length)
+static uint16_t crc16_update(uint16_t crc, const uint8_t *buffer, uint32_t length)
 {
-    uint16_t crc = 0xFFFFU;
     uint32_t i;
     uint8_t j;
 
@@ -28,6 +29,11 @@ uint16_t proto_bin_calc_crc16(const uint8_t *buffer, uint32_t length)
         }
     }
     return crc;
+}
+
+uint16_t proto_bin_calc_crc16(const uint8_t *buffer, uint32_t length)
+{
+    return crc16_update(0xFFFFU, buffer, length);
 }
 
 uint32_t proto_bin_pack_frame(uint8_t cmd_id, uint8_t seq, const void *payload, uint16_t payload_len, uint8_t *tx_buf, uint32_t max_len)
@@ -92,7 +98,7 @@ void proto_bin_parser_init(proto_bin_parser_t *parser)
 
 bool proto_bin_parse_byte(proto_bin_parser_t *p, uint8_t b)
 {
-    uint8_t hdr_buf[262];
+    uint8_t hdr_buf[6];
     uint16_t calc_crc;
 
     if (p == NULL) {
@@ -163,11 +169,11 @@ bool proto_bin_parse_byte(proto_bin_parser_t *p, uint8_t b)
             hdr_buf[3] = (uint8_t)((p->rx_len >> 8) & 0xFFU);
             hdr_buf[4] = p->cmd_id;
             hdr_buf[5] = p->seq;
-            if (p->rx_len > 0U) {
-                memcpy(&hdr_buf[6], p->payload_buf, p->rx_len);
-            }
 
-            calc_crc = proto_bin_calc_crc16(hdr_buf, 6U + (uint32_t)p->rx_len);
+            calc_crc = crc16_update(0xFFFFU, hdr_buf, 6U);
+            if (p->rx_len > 0U) {
+                calc_crc = crc16_update(calc_crc, p->payload_buf, p->rx_len);
+            }
             if (calc_crc == p->rx_crc) {
                 return true;
             }
@@ -282,11 +288,52 @@ void proto_bin_process_frame(uint8_t cmd_id, uint8_t seq, const uint8_t *payload
                     memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
                     cfg.torque_zero_mv = cs1237_get_latest_mv();
                     (void)bsp_flash_cfg_update(&cfg, true);
+                } else if (p->action == SYS_CTRL_SET_ELEC_AC) {
+                    if (!jsy_mk1031_request_elec_mode((uint8_t)ELEC_TYPE_AC)) {
+                        status_code = PROTO_ACK_ERR_PARAM;
+                    }
+                } else if (p->action == SYS_CTRL_SET_ELEC_DC) {
+                    if (!jsy_mk1031_request_elec_mode((uint8_t)ELEC_TYPE_DC)) {
+                        status_code = PROTO_ACK_ERR_PARAM;
+                    }
                 } else if (p->action == SYS_CTRL_DEV_FORCE_50HZ_ON) {
                     app_dyno_set_dev_force_50hz(true);
                 } else if (p->action == SYS_CTRL_DEV_FORCE_50HZ_OFF) {
                     app_dyno_set_dev_force_50hz(false);
                 } else {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_OTA_BEGIN:
+            if (len == sizeof(proto_ota_begin_payload_t) && payload != NULL) {
+                const proto_ota_begin_payload_t *p = (const proto_ota_begin_payload_t *)payload;
+                if (!app_ota_begin(p->total_size, p->crc32)) {
+                    status_code = app_dyno_is_active_mode() ? PROTO_ACK_ERR_FAULT_LOCK : PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_OTA_DATA:
+            if (len > 4U && payload != NULL) {
+                uint32_t offset;
+                memcpy(&offset, payload, 4U);
+                if (!app_ota_write_chunk(offset, &payload[4], (uint16_t)(len - 4U))) {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_OTA_END:
+            if (len == 0U) {
+                if (!app_ota_end()) {
                     status_code = PROTO_ACK_ERR_PARAM;
                 }
             } else {

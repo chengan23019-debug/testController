@@ -48,7 +48,7 @@ static void reconnect_timer_cb(void *arg)
 
 static void schedule_reconnect(void)
 {
-    uint32_t delay_ms = 500;
+    uint32_t delay_ms = 1500; /* Give AP time to clear stale association state */
     if (s_retry_count >= CONFIG_BRIDGE_WIFI_MAX_RETRY) {
         delay_ms = 5000; /* Backoff after fast retries */
     } else {
@@ -138,12 +138,21 @@ esp_err_t wifi_sta_remote_init(const char *ssid, const char *password, wifi_sta_
     strlcpy((char *)wifi_config.sta.ssid, use_ssid, sizeof(wifi_config.sta.ssid));
     strlcpy((char *)wifi_config.sta.password, use_pass, sizeof(wifi_config.sta.password));
     wifi_config.sta.threshold.authmode = (use_pass[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    /*
+     * Disable PMF by default for better compatibility with WPA2/WPA3 mixed routers
+     * (e.g. Xiaomi routers). Set capable=true, required=true only for WPA3-only APs.
+     */
+    wifi_config.sta.pmf_cfg.capable = false;
     wifi_config.sta.pmf_cfg.required = false;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* Disable Wi-Fi modem sleep to prevent ASSOC_EXPIRE (reason=4) and reduce bridge latency */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     /* Cache initial STA MAC */
     ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, s_sta_mac));
