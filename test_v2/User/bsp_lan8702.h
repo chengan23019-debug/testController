@@ -18,6 +18,8 @@ extern "C" {
 
 #define bsp_lan8702_init                bsp_lan8720_init
 #define bsp_lan8702_get_link_status     bsp_lan8720_get_link_status
+#define bsp_lan8702_sync_mac_speed_duplex bsp_lan8720_sync_mac_speed_duplex
+#define bsp_lan8702_get_diag            bsp_lan8720_get_diag
 #define bsp_lan8702_print_phy_regs      bsp_lan8720_print_phy_regs
 #define bsp_lan8702_send_packet         bsp_lan8720_send_packet
 #define bsp_lan8702_receive_packet      bsp_lan8720_receive_packet

@@ -17,7 +17,7 @@
   };
 
   const CHANNELS = [
-    { key: "torque_nm", label: "扭矩 (N·m)", axisLabel: "扭矩N·m", side: "right", color: "#58a6ff", enabled: true },
+    { key: "torque_nm", label: "扭矩 (N·m)", axisLabel: "扭矩N·m", side: "right", color: "#58a6ff", enabled: true, decimals: 4 },
     { key: "speed_rpm", label: "转速 (RPM)", axisLabel: "转速RPM", side: "right", color: "#3fb950", enabled: true, decimals: 1, minSpan: 2.0 },
     { key: "mech_power_w", label: "机械功率 (W)", axisLabel: "输出W", side: "right", color: "#d29922", enabled: true },
     { key: "elec_power", label: "电功率 (W)", axisLabel: "电功W", side: "left", color: "#f778ba", enabled: false },
@@ -158,7 +158,8 @@
     $("btnElecDc").classList.toggle("btn-primary", pt.elec_type === 2);
     $("btnElecDc").classList.toggle("btn-secondary", pt.elec_type !== 2);
 
-    $("valTorque").textContent = pt.torque_nm.toFixed(2);
+    $("valTorque").textContent = pt.torque_nm.toFixed(4);
+    $("valTorquePga").textContent = pt.pga_gain ? `PGA: ${pt.pga_gain}x` : "PGA: --";
     $("valSpeed").textContent = pt.speed_rpm.toFixed(1);
     $("valMechPwr").textContent = pt.mech_power_w.toFixed(1);
     $("valDac").textContent = pt.dac_voltage.toFixed(3);
@@ -561,6 +562,53 @@
       if (res) addLog("已下发扭矩去皮归零指令", "info");
     });
 
+    const updateStdTorque = () => {
+      const len = parseFloat($("calBarLen").value);
+      const weight = parseFloat($("calWeightN").value);
+      if (Number.isFinite(len) && Number.isFinite(weight)) {
+        $("calStdTorque").value = (weight * (len / 2)).toFixed(4);
+      }
+    };
+    $("calBarLen").addEventListener("input", updateStdTorque);
+    $("calWeightN").addEventListener("input", updateStdTorque);
+
+    $("btnCalTare").addEventListener("click", async () => {
+      const key = getSelectedKey();
+      if (!key) return;
+      const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/sys`, { action: 3 });
+      if (res) addLog("已下发空载扭矩去皮归零指令", "info");
+    });
+
+    $("btnCalStd").addEventListener("click", async () => {
+      const key = getSelectedKey();
+      if (!key) return;
+      const stdTorque = parseFloat($("calStdTorque").value);
+      if (!Number.isFinite(stdTorque) || Math.abs(stdTorque) < 1e-6) {
+        addLog("标准扭矩不能为 0", "warn");
+        return;
+      }
+      const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/cal_torque`, {
+        cal_mode: 0,
+        value: stdTorque,
+      });
+      if (res) addLog(`已下发标准扭矩标定 (${stdTorque.toFixed(4)} N·m)，下位机自动计算 gain 并存 Flash`, "ok");
+    });
+
+    $("btnCalDirect").addEventListener("click", async () => {
+      const key = getSelectedKey();
+      if (!key) return;
+      const gain = parseFloat($("calDirectGain").value);
+      if (!Number.isFinite(gain) || Math.abs(gain) < 1e-7) {
+        addLog("torque_gain 不能为 0", "warn");
+        return;
+      }
+      const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/cal_torque`, {
+        cal_mode: 1,
+        value: gain,
+      });
+      if (res) addLog(`已直接下发 torque_gain = ${gain} N·m/mV 并存 Flash`, "ok");
+    });
+
     $("btnIdle").addEventListener("click", async () => {
       const key = getSelectedKey();
       if (!key) return;
@@ -616,6 +664,96 @@
       if (!key) return;
       const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/sys`, { action: 5 });
       if (res) addLog("已下发切换直流测量 (DC) 指令", "info");
+    });
+
+    // DAC2 (PA5 / DAC0_OUT1) 12位原始码值直写 + 电压双向联动
+    const DAC1_VREF = 3.3;
+    const DAC1_MAX_RAW = 4095;
+    const dac1RawToVolt = (raw) => (raw / DAC1_MAX_RAW) * DAC1_VREF;
+    const dac1VoltToRaw = (volt) =>
+      Math.min(DAC1_MAX_RAW, Math.max(0, Math.round((volt / DAC1_VREF) * DAC1_MAX_RAW)));
+
+    const syncDac1FromRaw = (rawVal, updateRawInput = true) => {
+      const raw = Math.min(DAC1_MAX_RAW, Math.max(0, Math.round(rawVal)));
+      const volt = dac1RawToVolt(raw);
+      if (updateRawInput) $("dac1Raw").value = String(raw);
+      $("dac1Slider").value = String(raw);
+      $("dac1Voltage").value = volt.toFixed(3);
+      $("dac1SliderLabel").textContent = String(raw);
+      $("dac1SliderVolt").textContent = volt.toFixed(3);
+      return raw;
+    };
+
+    $("dac1Raw").addEventListener("input", (e) => {
+      const num = parseInt(e.target.value, 10);
+      if (Number.isFinite(num)) {
+        syncDac1FromRaw(num, false);
+      }
+    });
+
+    $("dac1Slider").addEventListener("input", (e) => {
+      const num = parseInt(e.target.value, 10);
+      if (Number.isFinite(num)) {
+        syncDac1FromRaw(num, true);
+      }
+    });
+
+    $("dac1Voltage").addEventListener("input", (e) => {
+      const num = parseFloat(e.target.value);
+      if (Number.isFinite(num)) {
+        const clamped = Math.min(DAC1_VREF, Math.max(0, num));
+        const raw = dac1VoltToRaw(clamped);
+        $("dac1Raw").value = String(raw);
+        $("dac1Slider").value = String(raw);
+        $("dac1SliderLabel").textContent = String(raw);
+        $("dac1SliderVolt").textContent = dac1RawToVolt(raw).toFixed(3);
+      }
+    });
+
+    const sendDac1Raw = async (rawValue) => {
+      const key = getSelectedKey();
+      if (!key) return;
+      if (!Number.isInteger(rawValue) || rawValue < 0 || rawValue > DAC1_MAX_RAW) {
+        addLog("DAC1 原始码值必须在 0 ~ 4095 整数范围内", "warn");
+        return;
+      }
+      const res = await apiPost(`/api/stations/${encodeURIComponent(key)}/dac`, {
+        channel: 1,
+        raw_value: rawValue,
+      });
+      if (res) {
+        addLog(
+          `已下发 DAC2 (PA5) 码值: ${rawValue} (≈ ${dac1RawToVolt(rawValue).toFixed(3)} V)`,
+          "ok"
+        );
+      }
+    };
+
+    $("btnDac1Dec").addEventListener("click", async () => {
+      const curr = parseInt($("dac1Raw").value, 10);
+      const next = syncDac1FromRaw((Number.isFinite(curr) ? curr : 0) - 1, true);
+      await sendDac1Raw(next);
+    });
+
+    $("btnDac1Inc").addEventListener("click", async () => {
+      const curr = parseInt($("dac1Raw").value, 10);
+      const next = syncDac1FromRaw((Number.isFinite(curr) ? curr : 0) + 1, true);
+      await sendDac1Raw(next);
+    });
+
+    $("btnSetDac1").addEventListener("click", async () => {
+      const raw = parseInt($("dac1Raw").value, 10);
+      if (!Number.isFinite(raw)) {
+        addLog("请输入有效的 DAC1 整数码值 (0 ~ 4095)", "warn");
+        return;
+      }
+      const clamped = syncDac1FromRaw(raw, true);
+      await sendDac1Raw(clamped);
+    });
+
+    $("btnZeroDac1").addEventListener("click", async () => {
+      syncDac1FromRaw(0, true);
+      await sendDac1Raw(0);
     });
 
     $("btnStartOta").addEventListener("click", async () => {

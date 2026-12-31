@@ -230,10 +230,11 @@ void vTaskStartScheduler( void )
 void vTaskDelay( const TickType_t xTicksToDelay )
 {
 	TCB_t *pxTCB;
+	TickType_t xTimeToWake;
 
 	if( xTicksToDelay > ( TickType_t ) 0U )
 	{
-		vTaskSuspendAll();
+		taskENTER_CRITICAL();
 		{
 			pxTCB = pxCurrentTCB;
 			if( uxListRemove( &( pxTCB->xStateListItem ) ) == ( UBaseType_t ) 0 )
@@ -241,10 +242,19 @@ void vTaskDelay( const TickType_t xTicksToDelay )
 				taskRESET_READY_PRIORITY( pxTCB->uxPriority );
 			}
 
-			listSET_LIST_ITEM_VALUE( &( pxTCB->xStateListItem ), xTickCount + xTicksToDelay );
-			vListInsert( pxDelayedTaskList, &( pxTCB->xStateListItem ) );
+			xTimeToWake = xTickCount + xTicksToDelay;
+			listSET_LIST_ITEM_VALUE( &( pxTCB->xStateListItem ), xTimeToWake );
+
+			if( xTimeToWake < xTickCount )
+			{
+				vListInsert( pxOverflowDelayedTaskList, &( pxTCB->xStateListItem ) );
+			}
+			else
+			{
+				vListInsert( pxDelayedTaskList, &( pxTCB->xStateListItem ) );
+			}
 		}
-		( void ) xTaskResumeAll();
+		taskEXIT_CRITICAL();
 		portYIELD_WITHIN_API();
 	}
 }
@@ -253,18 +263,20 @@ void vTaskDelayUntil( TickType_t * const pxPreviousWakeTime, const TickType_t xT
 {
 	TickType_t xTimeToWake;
 	TickType_t xTicksToDelay;
+	TickType_t xConstTickCount;
 
 	if( pxPreviousWakeTime == NULL || xTimeIncrement == ( TickType_t ) 0U )
 	{
 		return;
 	}
 
+	xConstTickCount = xTaskGetTickCount();
 	xTimeToWake = *pxPreviousWakeTime + xTimeIncrement;
-	xTicksToDelay = xTimeToWake - xTickCount;
+	xTicksToDelay = xTimeToWake - xConstTickCount;
 
 	if( ( ( int32_t ) xTicksToDelay ) <= 0 )
 	{
-		*pxPreviousWakeTime = xTickCount;
+		*pxPreviousWakeTime = xConstTickCount;
 		portYIELD_WITHIN_API();
 	}
 	else
@@ -296,37 +308,57 @@ void vTaskIncrementTick( void )
 {
 	TCB_t * pxTCB;
 	TickType_t xItemValue;
+	UBaseType_t uxSavedInterruptStatus;
 
 	if( xSchedulerRunning != pdFALSE )
 	{
-		const TickType_t xConstTickCount = xTickCount + ( TickType_t ) 1U;
-		xTickCount = xConstTickCount;
-
-		if( listLIST_IS_EMPTY( pxDelayedTaskList ) == pdFALSE )
+		uxSavedInterruptStatus = portSET_INTERRUPT_MASK_FROM_ISR();
 		{
-			for( ;; )
+			if( uxSchedulerSuspended == ( UBaseType_t ) pdFALSE )
 			{
-				if( listLIST_IS_EMPTY( pxDelayedTaskList ) != pdFALSE )
+				const TickType_t xConstTickCount = xTickCount + ( TickType_t ) 1U;
+				xTickCount = xConstTickCount;
+
+				if( xConstTickCount == ( TickType_t ) 0U )
 				{
-					break;
+					List_t *pxTemp = pxDelayedTaskList;
+					pxDelayedTaskList = pxOverflowDelayedTaskList;
+					pxOverflowDelayedTaskList = pxTemp;
+					xNumOfOverflows++;
 				}
 
-				pxTCB = ( TCB_t * ) listGET_OWNER_OF_HEAD_ENTRY( pxDelayedTaskList );
-				xItemValue = listGET_LIST_ITEM_VALUE( &( pxTCB->xStateListItem ) );
-
-				if( xConstTickCount < xItemValue )
+				if( listLIST_IS_EMPTY( pxDelayedTaskList ) == pdFALSE )
 				{
-					break;
-				}
+					for( ;; )
+					{
+						if( listLIST_IS_EMPTY( pxDelayedTaskList ) != pdFALSE )
+						{
+							break;
+						}
 
-				( void ) uxListRemove( &( pxTCB->xStateListItem ) );
-				if( pxTCB->xEventListItem.pxContainer != NULL )
-				{
-					( void ) uxListRemove( &( pxTCB->xEventListItem ) );
+						pxTCB = ( TCB_t * ) listGET_OWNER_OF_HEAD_ENTRY( pxDelayedTaskList );
+						xItemValue = listGET_LIST_ITEM_VALUE( &( pxTCB->xStateListItem ) );
+
+						if( xConstTickCount < xItemValue )
+						{
+							break;
+						}
+
+						( void ) uxListRemove( &( pxTCB->xStateListItem ) );
+						if( pxTCB->xEventListItem.pxContainer != NULL )
+						{
+							( void ) uxListRemove( &( pxTCB->xEventListItem ) );
+						}
+						prvAddTaskToReadyList( pxTCB );
+					}
 				}
-				prvAddTaskToReadyList( pxTCB );
+			}
+			else
+			{
+				++uxPendedTicks;
 			}
 		}
+		portCLEAR_INTERRUPT_MASK_FROM_ISR( uxSavedInterruptStatus );
 	}
 }
 
@@ -334,24 +366,62 @@ void vTaskSwitchContext( void )
 {
 	if( xSchedulerRunning != pdFALSE )
 	{
-		while( listLIST_IS_EMPTY( &( pxReadyTasksLists[ uxTopReadyPriority ] ) ) )
+		if( uxSchedulerSuspended != ( UBaseType_t ) pdFALSE )
 		{
-			--uxTopReadyPriority;
+			xYieldPending = pdTRUE;
 		}
+		else
+		{
+			xYieldPending = pdFALSE;
+			while( ( uxTopReadyPriority > ( UBaseType_t ) 0U ) &&
+			       listLIST_IS_EMPTY( &( pxReadyTasksLists[ uxTopReadyPriority ] ) ) )
+			{
+				--uxTopReadyPriority;
+			}
 
-		listGET_OWNER_OF_NEXT_ENTRY( pxCurrentTCB, &( pxReadyTasksLists[ uxTopReadyPriority ] ) );
+			listGET_OWNER_OF_NEXT_ENTRY( pxCurrentTCB, &( pxReadyTasksLists[ uxTopReadyPriority ] ) );
+		}
 	}
 }
 
 void vTaskSuspendAll( void )
 {
-	uxSchedulerSuspended = pdTRUE;
+	taskENTER_CRITICAL();
+	{
+		++uxSchedulerSuspended;
+	}
+	taskEXIT_CRITICAL();
 }
 
 BaseType_t xTaskResumeAll( void )
 {
-	uxSchedulerSuspended = pdFALSE;
-	return pdTRUE;
+	BaseType_t xAlreadyYielded = pdFALSE;
+
+	taskENTER_CRITICAL();
+	{
+		if( uxSchedulerSuspended > ( UBaseType_t ) 0U )
+		{
+			--uxSchedulerSuspended;
+		}
+
+		if( uxSchedulerSuspended == ( UBaseType_t ) pdFALSE )
+		{
+			while( uxPendedTicks > ( UBaseType_t ) 0U )
+			{
+				--uxPendedTicks;
+				vTaskIncrementTick();
+			}
+
+			if( xYieldPending != pdFALSE )
+			{
+				xAlreadyYielded = pdTRUE;
+				portYIELD_WITHIN_API();
+			}
+		}
+	}
+	taskEXIT_CRITICAL();
+
+	return xAlreadyYielded;
 }
 
 BaseType_t xTaskGetSchedulerState( void )

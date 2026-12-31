@@ -87,7 +87,9 @@ static bool write_slot(uint32_t addr, uint32_t sector, const dyno_persist_cfg_t 
     fmc_unlock();
     fmc_flag_clear(FMC_FLAG_END | FMC_FLAG_OPERR | FMC_FLAG_WPERR | FMC_FLAG_PGMERR | FMC_FLAG_PGSERR);
 
+    fwdgt_counter_reload();
     state = fmc_sector_erase(sector);
+    fwdgt_counter_reload();
     if (state != FMC_READY) {
         fmc_lock();
         return false;

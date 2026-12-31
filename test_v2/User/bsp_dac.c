@@ -38,6 +38,24 @@ void bsp_dac_init(void)
 }
 
 /**
+ * @brief Set DAC output using 12-bit raw register value directly (0 to 4095)
+ * @param channel: 0 for PA4 (DAC_OUT0), 1 for PA5 (DAC_OUT1)
+ * @param raw_value: 12-bit digital code (0 to 4095)
+ */
+void bsp_dac_set_raw(uint8_t channel, uint16_t raw_value)
+{
+    if(raw_value > 4095U) {
+        raw_value = 4095U;
+    }
+
+    if(channel == 0) {
+        dac_data_set(DAC0, DAC_OUT0, DAC_ALIGN_12B_R, raw_value);
+    } else if(channel == 1) {
+        dac_data_set(DAC0, DAC_OUT1, DAC_ALIGN_12B_R, raw_value);
+    }
+}
+
+/**
  * @brief Set DAC output voltage
  * @param channel: 0 for PA4 (DAC_OUT0), 1 for PA5 (DAC_OUT1)
  * @param voltage: Target voltage (0.0f to 3.3f)
@@ -47,22 +65,18 @@ void bsp_dac_set_voltage(uint8_t channel, float voltage)
     /* Vref is typically 3.3V on the Liangshan Pi board */
     const float vref = 3.3f;
     uint16_t dac_value = 0;
-    
+
     if(voltage < 0.0f) {
         voltage = 0.0f;
     } else if(voltage > vref) {
         voltage = vref;
     }
-    
-    /* Convert voltage to 12-bit digital value (0 to 4095) */
-    dac_value = (uint16_t)((voltage / vref) * 4095.0f);
-    
+
+    /* Convert voltage to 12-bit digital value (0 to 4095) with rounding */
+    dac_value = (uint16_t)((voltage / vref) * 4095.0f + 0.5f);
+
     /* Print debug information to USART */
     // printf("DAC Channel %d: Set to %d mV, Register Value = %d\r\n", channel, (int)(voltage * 1000.0f), dac_value);
-    
-    if(channel == 0) {
-        dac_data_set(DAC0, DAC_OUT0, DAC_ALIGN_12B_R, dac_value);
-    } else if(channel == 1) {
-        dac_data_set(DAC0, DAC_OUT1, DAC_ALIGN_12B_R, dac_value);
-    }
+
+    bsp_dac_set_raw(channel, dac_value);
 }

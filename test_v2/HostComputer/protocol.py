@@ -23,6 +23,8 @@ CMD_SET_IO = 0x11
 CMD_SET_PID = 0x12
 CMD_SET_SAFETY = 0x13
 CMD_SYS_CTRL = 0x14
+CMD_CAL_TORQUE = 0x15
+CMD_SET_DAC = 0x16
 CMD_OTA_BEGIN = 0x20
 CMD_OTA_DATA = 0x21
 CMD_OTA_END = 0x22
@@ -113,6 +115,7 @@ class TelemetryPoint:
     power_factor: float
     elec_frequency: float
     efficiency: float
+    pga_gain: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -164,6 +167,14 @@ def pack_sys_ctrl(action: int) -> bytes:
     return struct.pack("<B", action & 0xFF)
 
 
+def pack_cal_torque(cal_mode: int, value: float) -> bytes:
+    return struct.pack("<Bf", cal_mode & 0xFF, value)
+
+
+def pack_set_dac(channel: int, raw_value: int) -> bytes:
+    return struct.pack("<BH", channel & 0xFF, raw_value & 0xFFFF)
+
+
 def pack_ota_begin(total_size: int, crc32_val: int) -> bytes:
     return struct.pack("<II", total_size, crc32_val & 0xFFFFFFFF)
 
@@ -203,6 +214,8 @@ def parse_telemetry_payload(payload: bytes, rx_time: float) -> TelemetryPoint | 
         freq,
         eff,
     ) = struct.unpack("<IBBBBffffffffff", payload[:48])
+    pga_map = {0: 1, 1: 2, 2: 64, 3: 128}
+    pga_gain = pga_map.get((io_status >> 4) & 0x03, 0) if (io_status & 0x40) else 0
     return TelemetryPoint(
         rx_time=rx_time,
         timestamp_ms=ts,
@@ -222,6 +235,7 @@ def parse_telemetry_payload(payload: bytes, rx_time: float) -> TelemetryPoint | 
         power_factor=round(pf, 4),
         elec_frequency=round(freq, 2),
         efficiency=round(eff, 2),
+        pga_gain=pga_gain,
     )
 
 

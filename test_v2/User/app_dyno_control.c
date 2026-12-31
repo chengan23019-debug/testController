@@ -119,10 +119,23 @@ float dyno_pid_calc_stub(uint8_t loop_type, float target, float feedback, float 
     return dyno_pid_compute(&sg_pid_torque, &cfg, target - feedback, dt);
 }
 
+/* PA5 (DAC0_OUT1) 待机手动测试输出码值 (0 ~ 4095, 默认 0), 由上位机 CMD_SET_DAC 实时更新 */
+static volatile uint16_t g_test_dac_ch1_raw = 0U;
+
+void app_dyno_set_test_dac_raw(uint16_t raw_value)
+{
+    if (raw_value > 4095U) {
+        raw_value = 4095U;
+    }
+    g_test_dac_ch1_raw = raw_value;
+}
+
 void app_dyno_control_init(void)
 {
     bsp_dac_init();
-    bsp_dac_set_voltage(0, 0.0f);
+    g_test_dac_ch1_raw = 0U;
+    bsp_dac_set_voltage(0, 0.0f);  /* PA4 (DAC0_OUT0) 默认输出 0V */
+    bsp_dac_set_raw(1, 0U);        /* PA5 (DAC0_OUT1) 默认输出 0V */
     dyno_pid_reset(&sg_pid_torque);
     dyno_pid_reset(&sg_pid_speed);
     dyno_pid_reset(&sg_pid_pout);
@@ -139,8 +152,10 @@ void app_task_dyno_control(void *pvParameters)
     dyno_pid_config_t pid_cfg;
     const dyno_persist_cfg_t *flash_cfg;
     float torque_nm;
+    float torque_disp_nm;
     float speed_rpm;
     float mech_power_w;
+    float mech_power_disp_w;
     float dac_out;
     float dac_hw;
     float ramp_target;
@@ -161,12 +176,15 @@ void app_task_dyno_control(void *pvParameters)
 
         flash_cfg = bsp_flash_cfg_get();
         torque_nm = cs1237_get_160hz_torque_nm(flash_cfg->torque_zero_mv, flash_cfg->torque_gain);
+        torque_disp_nm = cs1237_get_stable_torque_nm(flash_cfg->torque_zero_mv, flash_cfg->torque_gain);
         speed_rpm = bsp_timer_get_speed_rpm();
 
         if (speed_rpm > 0.1f || speed_rpm < -0.1f) {
             mech_power_w = (torque_nm * speed_rpm) / 9.549297f;
+            mech_power_disp_w = (torque_disp_nm * speed_rpm) / 9.549297f;
         } else {
             mech_power_w = 0.0f;
+            mech_power_disp_w = 0.0f;
         }
 
         app_dyno_get_ctrl_ctx(&ctx);
@@ -182,8 +200,17 @@ void app_task_dyno_control(void *pvParameters)
                 sg_ramp_current   = 0.0f;
                 sg_last_target    = 0.0f;
             }
-            bsp_dac_set_voltage(0, 0.0f);
-            app_dyno_update_mech(torque_nm, speed_rpm, mech_power_w, 0.0f);
+            /* 故障锁存强制归零；待机模式跟随上位机 CMD_SET_DAC 下发的 PA5 码值实时输出 */
+            if (ctx.fault_locked) {
+                g_test_dac_ch1_raw = 0U;
+                bsp_dac_set_raw(1, 0U);
+                app_dyno_update_mech(torque_disp_nm, speed_rpm, mech_power_disp_w, 0.0f);
+            } else {
+                uint16_t idle_raw = g_test_dac_ch1_raw;
+                float idle_v = ((float)idle_raw / 4095.0f) * 3.3f;
+                bsp_dac_set_raw(1, idle_raw);
+                app_dyno_update_mech(torque_disp_nm, speed_rpm, mech_power_disp_w, idle_v);
+            }
             continue;
         }
 
@@ -235,8 +262,8 @@ void app_task_dyno_control(void *pvParameters)
                 if (ctx.pout_min_speed_rpm > 0.0f && speed_rpm < ctx.pout_min_speed_rpm) {
                     app_dyno_trigger_fault_latch(DYNO_ALARM_STALL);
                     bsp_io_set_relays(BSP_IO_RELAY_FAN);
-                    bsp_dac_set_voltage(0, 0.0f);
-                    app_dyno_update_mech(torque_nm, speed_rpm, mech_power_w, 0.0f);
+                    bsp_dac_set_voltage(1, 0.0f);
+                    app_dyno_update_mech(torque_disp_nm, speed_rpm, mech_power_disp_w, 0.0f);
                     continue;
                 }
                 ramp_target = ramp_advance(ctx.target_value);
@@ -271,7 +298,7 @@ void app_task_dyno_control(void *pvParameters)
             dac_hw = ctx.safety.max_dac_limit;
         }
 
-        bsp_dac_set_voltage(0, dac_hw);
-        app_dyno_update_mech(torque_nm, speed_rpm, mech_power_w, dac_out);
+        bsp_dac_set_voltage(1, dac_hw);
+        app_dyno_update_mech(torque_disp_nm, speed_rpm, mech_power_disp_w, dac_out);
     }
 }

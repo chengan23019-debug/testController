@@ -110,8 +110,12 @@ float cs1237_raw_to_voltage_mv(int32_t raw_val, cs1237_pga_t pga, float vref_vol
 
 /* 160Hz/50Hz 滤波与中断服务接口 */
 void cs1237_register_ctrl_task(void *task_handle);
+void cs1237_set_auto_range(uint8_t enable);
+uint8_t cs1237_get_auto_range(void);
 float cs1237_get_160hz_torque_nm(float zero_mv, float gain);
+float cs1237_get_stable_torque_nm(float zero_mv, float gain);
 float cs1237_get_latest_mv(void);
+float cs1237_get_stable_mv(void);
 void torque_filter_push_isr(int32_t raw_adc);
 int32_t torque_filter_get_averaged(void);
 float cs1237_get_filtered_torque_nm(float coeff);

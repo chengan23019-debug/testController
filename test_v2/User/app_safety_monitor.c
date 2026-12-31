@@ -30,7 +30,7 @@ void app_safety_fwdgt_init(void)
 
 static void trigger_hw_fault(uint8_t alarm_bit, bool *fan_cooldown_active, TickType_t *cooldown_start_tick)
 {
-    bsp_dac_set_voltage(0, 0.0f);
+    bsp_dac_set_voltage(1, 0.0f);
     app_dyno_trigger_fault_latch(alarm_bit);
     bsp_io_set_relays(BSP_IO_RELAY_FAN);
     *fan_cooldown_active = true;

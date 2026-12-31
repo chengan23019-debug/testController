@@ -64,6 +64,16 @@ class SysCtrlRequest(BaseModel):
     action: int = Field(ge=1, le=11)  # 1=急停, 2=清故障, 3=去皮, 4=交流测量, 5=直流测量; 10/11 [TEMP DEV] 强制50Hz开关
 
 
+class CalTorqueRequest(BaseModel):
+    cal_mode: int = Field(ge=0, le=1)  # 0=标准扭矩两点标定, 1=直接设置torque_gain(N.m/mV)
+    value: float
+
+
+class DacRequest(BaseModel):
+    channel: int = Field(default=1, ge=0, le=1)  # 0=DAC0_OUT0(PA4), 1=DAC0_OUT1(PA5)
+    raw_value: int = Field(ge=0, le=4095)  # 12位原始码值 (0 ~ 4095)
+
+
 class HeartbeatRequest(BaseModel):
     enabled: bool
 
@@ -219,6 +229,22 @@ async def post_safety(key: str, req: SafetyRequest):
 @app.post("/api/stations/{key}/sys")
 async def post_sys(key: str, req: SysCtrlRequest):
     ok, msg, seq = tcp_manager.send_sys_ctrl(key, req.action)
+    return _handle_cmd_result(ok, msg, seq)
+
+
+@app.post("/api/stations/{key}/cal_torque")
+async def post_cal_torque(key: str, req: CalTorqueRequest):
+    if req.cal_mode == 0 and abs(req.value) < 1e-6:
+        raise HTTPException(status_code=400, detail="标准扭矩不能为 0")
+    if req.cal_mode == 1 and abs(req.value) < 1e-7:
+        raise HTTPException(status_code=400, detail="torque_gain 不能为 0")
+    ok, msg, seq = tcp_manager.send_cal_torque(key, req.cal_mode, req.value)
+    return _handle_cmd_result(ok, msg, seq)
+
+
+@app.post("/api/stations/{key}/dac")
+async def post_dac(key: str, req: DacRequest):
+    ok, msg, seq = tcp_manager.send_dac(key, req.channel, req.raw_value)
     return _handle_cmd_result(ok, msg, seq)
 
 

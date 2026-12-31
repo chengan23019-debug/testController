@@ -35,8 +35,12 @@ from protocol import (
     CMD_SET_PID,
     CMD_SET_SAFETY,
     CMD_SYS_CTRL,
+    CMD_CAL_TORQUE,
+    CMD_SET_DAC,
     FrameStreamParser,
     TelemetryPoint,
+    pack_cal_torque,
+    pack_set_dac,
     pack_frame,
     pack_ota_begin,
     pack_ota_data,
@@ -286,6 +290,12 @@ class DynoTcpManager:
 
     def send_sys_ctrl(self, key: str, action: int):
         return self.send_command(key, CMD_SYS_CTRL, pack_sys_ctrl(action))
+
+    def send_cal_torque(self, key: str, cal_mode: int, value: float):
+        return self.send_command(key, CMD_CAL_TORQUE, pack_cal_torque(cal_mode, value))
+
+    def send_dac(self, key: str, channel: int, raw_value: int):
+        return self.send_command(key, CMD_SET_DAC, pack_set_dac(channel, raw_value))
 
     def send_command_and_wait_ack(
         self, key: str, cmd_id: int, payload: bytes, timeout: float = 3.0

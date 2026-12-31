@@ -6,11 +6,13 @@
   */
 
 #include "app_protocol_binary.h"
+#include "bsp_dac.h"
 #include "bsp_io.h"
 #include "bsp_cs1237.h"
 #include "bsp_flash_cfg.h"
 #include "bsp_jsy_mk1031.h"
 #include "app_ota.h"
+#include <math.h>
 #include <string.h>
 
 static uint16_t crc16_update(uint16_t crc, const uint8_t *buffer, uint32_t length)
@@ -65,10 +67,14 @@ uint32_t proto_bin_pack_frame(uint8_t cmd_id, uint8_t seq, const void *payload, 
 
 uint32_t proto_bin_pack_telemetry(uint8_t seq, const dyno_telemetry_snapshot_t *snap, uint8_t *tx_buf, uint32_t max_len)
 {
+    dyno_telemetry_snapshot_t pkt;
     if (snap == NULL) {
         return 0U;
     }
-    return proto_bin_pack_frame(CMD_DATA_REPORT, seq, snap, (uint16_t)sizeof(dyno_telemetry_snapshot_t), tx_buf, max_len);
+    memcpy(&pkt, snap, sizeof(dyno_telemetry_snapshot_t));
+    /* [TEMP] Bit6=有效标志, Bit5:4=CS1237当前PGA档位 (0:1x, 1:2x, 2:64x, 3:128x) */
+    pkt.io_status = (uint8_t)((pkt.io_status & 0x8FU) | 0x40U | (((uint8_t)cs1237_get_current_pga() & 0x03U) << 4));
+    return proto_bin_pack_frame(CMD_DATA_REPORT, seq, &pkt, (uint16_t)sizeof(dyno_telemetry_snapshot_t), tx_buf, max_len);
 }
 
 uint32_t proto_bin_pack_register(uint8_t seq, uint8_t *tx_buf, uint32_t max_len)
@@ -286,7 +292,7 @@ void proto_bin_process_frame(uint8_t cmd_id, uint8_t seq, const uint8_t *payload
                 } else if (p->action == SYS_CTRL_TARE_TORQUE) {
                     dyno_persist_cfg_t cfg;
                     memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
-                    cfg.torque_zero_mv = cs1237_get_latest_mv();
+                    cfg.torque_zero_mv = cs1237_get_stable_mv();
                     (void)bsp_flash_cfg_update(&cfg, true);
                 } else if (p->action == SYS_CTRL_SET_ELEC_AC) {
                     if (!jsy_mk1031_request_elec_mode((uint8_t)ELEC_TYPE_AC)) {
@@ -302,6 +308,63 @@ void proto_bin_process_frame(uint8_t cmd_id, uint8_t seq, const uint8_t *payload
                     app_dyno_set_dev_force_50hz(false);
                 } else {
                     status_code = PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_CAL_TORQUE:
+            if (len == sizeof(proto_cal_torque_payload_t) && payload != NULL) {
+                proto_cal_torque_payload_t cal;
+                dyno_persist_cfg_t cfg;
+                memcpy(&cal, payload, sizeof(proto_cal_torque_payload_t));
+                if ((cal.value != cal.value) || (fabsf(cal.value) > 1.0e9f)) {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                } else if (cal.cal_mode == 0U) {
+                    float curr_mv = cs1237_get_stable_mv();
+                    float delta_mv;
+                    memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
+                    delta_mv = curr_mv - cfg.torque_zero_mv;
+                    if ((fabsf(cal.value) < 1.0e-6f) || (fabsf(delta_mv) < 1.0e-6f)) {
+                        status_code = PROTO_ACK_ERR_PARAM;
+                    } else {
+                        cfg.torque_gain = cal.value / delta_mv;
+                        if (!bsp_flash_cfg_update(&cfg, true)) {
+                            status_code = PROTO_ACK_ERR_PARAM;
+                        }
+                    }
+                } else if (cal.cal_mode == 1U) {
+                    if (fabsf(cal.value) < 1.0e-7f) {
+                        status_code = PROTO_ACK_ERR_PARAM;
+                    } else {
+                        memcpy(&cfg, bsp_flash_cfg_get(), sizeof(dyno_persist_cfg_t));
+                        cfg.torque_gain = cal.value;
+                        if (!bsp_flash_cfg_update(&cfg, true)) {
+                            status_code = PROTO_ACK_ERR_PARAM;
+                        }
+                    }
+                } else {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                }
+            } else {
+                status_code = PROTO_ACK_ERR_PARAM;
+            }
+            break;
+
+        case CMD_SET_DAC:
+            if (len == sizeof(proto_set_dac_payload_t) && payload != NULL) {
+                proto_set_dac_payload_t p;
+                memcpy(&p, payload, sizeof(proto_set_dac_payload_t));
+                if (p.channel > 1U || p.raw_value > 4095U) {
+                    status_code = PROTO_ACK_ERR_PARAM;
+                } else if (p.channel == 1U && ctx.fault_locked) {
+                    status_code = PROTO_ACK_ERR_FAULT_LOCK;
+                } else {
+                    if (p.channel == 1U) {
+                        app_dyno_set_test_dac_raw(p.raw_value);
+                    }
+                    bsp_dac_set_raw(p.channel, p.raw_value);
                 }
             } else {
                 status_code = PROTO_ACK_ERR_PARAM;

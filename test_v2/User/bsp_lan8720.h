@@ -57,9 +57,19 @@ extern "C" {
 #define LAN8720_OK                      0
 #define LAN8720_ERROR                   (-1)
 
+/* Ethernet Driver Diagnostic Counters */
+typedef struct {
+    uint32_t rx_drop_cnt;
+    uint32_t rx_rbu_recover_cnt;
+    uint32_t tx_err_cnt;
+    uint32_t smi_err_cnt;
+} lan8720_diag_t;
+
 /* Function Prototypes */
 int bsp_lan8720_init(void);
 uint8_t bsp_lan8720_get_link_status(void);
+void bsp_lan8720_sync_mac_speed_duplex(void);
+void bsp_lan8720_get_diag(lan8720_diag_t *out_diag);
 void bsp_lan8720_print_phy_regs(void);
 int bsp_lan8720_send_packet(uint8_t *p_buf, uint16_t len);
 uint16_t bsp_lan8720_receive_packet(uint8_t *p_buf, uint16_t max_len);

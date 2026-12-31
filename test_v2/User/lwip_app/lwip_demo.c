@@ -17,10 +17,16 @@ static uint32_t sg_arp_timer = 0;
 static uint32_t sg_dhcp_fine_timer = 0;
 static uint32_t sg_dhcp_coarse_timer = 0;
 static uint32_t sg_igmp_timer = 0;
+static uint32_t sg_link_check_timer = 0;
 static uint32_t sg_dhcp_start_tick = 0;
 static uint8_t  sg_dhcp_status = 0;
 static uint8_t  sg_last_link_state = 0;
+static uint8_t  sg_link_down_cnt = 0;
 static uint8_t  sg_static_fallback_done = 0;
+
+#define LWIP_LINK_CHECK_INTERVAL_MS     250U
+#define LWIP_LINK_DOWN_DEBOUNCE_COUNT   4U
+#define LWIP_RX_BUDGET_PER_POLL         16U
 
 /**
  * @brief  配置并应用默认静态 IP (当无 DHCP 或超时使用)
@@ -73,8 +79,10 @@ void lwip_demo_init(void)
     /* Start DHCP Auto IP Acquisition */
     dhcp_start(&g_netif);
     sg_dhcp_start_tick = sys_now();
+    sg_link_check_timer = sg_dhcp_start_tick;
     sg_dhcp_status = 0;
     sg_static_fallback_done = 0;
+    sg_link_down_cnt = 0;
     sg_last_link_state = bsp_lan8702_get_link_status();
 
     printf("[DHCP] Fast DHCP request started (Timeout: 4000ms -> Static fallback)...\r\n");
@@ -88,25 +96,47 @@ void lwip_demo_poll(void)
 {
     uint32_t now = sys_now();
     uint8_t current_link;
+    uint8_t rx_count = 0U;
 
-    /* 1. Poll incoming Ethernet frames until queue is empty */
-    while (ethernetif_input(&g_netif) == ERR_OK) {
+    /* 1. Poll incoming Ethernet frames (bounded per poll to avoid starving TCP timers) */
+    while ((rx_count < LWIP_RX_BUDGET_PER_POLL) && (ethernetif_input(&g_netif) == ERR_OK)) {
+        rx_count++;
     }
 
-    /* 2. Check Physical Link State changes (Auto-restart DHCP on fresh plug-in) */
-    current_link = bsp_lan8702_get_link_status();
-    if (current_link != sg_last_link_state) {
-        sg_last_link_state = current_link;
+    /* 2. Check Physical Link State every 250ms with 1.0s Link-DOWN debounce */
+    if ((now - sg_link_check_timer) >= LWIP_LINK_CHECK_INTERVAL_MS) {
+        sg_link_check_timer = now;
+        current_link = bsp_lan8702_get_link_status();
+
         if (current_link) {
-            printf("[NetTask] Ethernet Cable Plugged in! Restarting Fast DHCP...\r\n");
-            netif_set_link_up(&g_netif);
-            dhcp_start(&g_netif);
-            sg_dhcp_start_tick = now;
-            sg_static_fallback_done = 0;
-            sg_dhcp_status = 0;
+            if (sg_link_down_cnt > 0U) {
+                printf("[NetTask] PHY link recovered after %u transient down sample(s).\r\n",
+                       (unsigned int)sg_link_down_cnt);
+                sg_link_down_cnt = 0U;
+            }
+            if (sg_last_link_state == 0U) {
+                sg_last_link_state = 1U;
+                bsp_lan8702_sync_mac_speed_duplex();
+                printf("[NetTask] Ethernet Cable Plugged in! Restarting Fast DHCP...\r\n");
+                netif_set_link_up(&g_netif);
+                dhcp_start(&g_netif);
+                sg_dhcp_start_tick = now;
+                sg_static_fallback_done = 0;
+                sg_dhcp_status = 0;
+            }
         } else {
-            printf("[NetTask] Ethernet Cable Unplugged!\r\n");
-            netif_set_link_down(&g_netif);
+            if (sg_last_link_state != 0U) {
+                if (sg_link_down_cnt < LWIP_LINK_DOWN_DEBOUNCE_COUNT) {
+                    sg_link_down_cnt++;
+                }
+                if (sg_link_down_cnt >= LWIP_LINK_DOWN_DEBOUNCE_COUNT) {
+                    sg_last_link_state = 0U;
+                    sg_link_down_cnt = 0U;
+                    printf("[NetTask] Ethernet Cable Unplugged! (confirmed after %ums)\r\n",
+                           (unsigned int)(LWIP_LINK_CHECK_INTERVAL_MS * LWIP_LINK_DOWN_DEBOUNCE_COUNT));
+                    netif_set_link_down(&g_netif);
+                }
+            }
         }
     }
 
@@ -169,10 +199,10 @@ void lwip_demo_poll(void)
             printf("[DHCP] IP address released or lost!\r\n");
         }
 
-        /* 8. DHCP 超时快速回退机制：超过 4 秒无响应 (如网线直连电脑无DHCP)，自动切换为静态 IP */
+        /* 8. DHCP 超时快速回退机制：超过 4 秒无响应先切静态 IP，同时保留 DHCP 继续等待路由器应答 */
         if (!sg_static_fallback_done && (now - sg_dhcp_start_tick) >= 4000U) {
             sg_static_fallback_done = 1;
-            printf("[DHCP] Timeout after 4000ms. Activating Static Fallback IP...\r\n");
+            printf("[DHCP] Timeout after 4000ms. Activating Static Fallback IP (keeping DHCP active)...\r\n");
             lwip_demo_apply_static_ip();
         }
     }

@@ -85,18 +85,29 @@ static void app_task_network(void *pvParameters)
             }
         }
 
-        /* 3. 非阻塞网络链路状态与 TCP Client 状态定时检测 (每 3000ms) */
+        /* 3. 非阻塞网络链路状态与 TCP Client 诊断日志 (每 3000ms) */
         if ((sys_now() - last_link_ticks) >= 3000U) {
+            lan8720_diag_t eth_diag;
             last_link_ticks = sys_now();
-            link_status = bsp_lan8702_get_link_status();
-            printf("[NetTask] Link: %s | TCP Client: %s | Local IP: %d.%d.%d.%d | Sent: %u pkts\r\n",
+            link_status = netif_is_link_up(&g_netif) ? 1U : 0U;
+            bsp_lan8702_get_diag(&eth_diag);
+            printf("[NetTask] Link:%s | TCP:%s | IP:%d.%d.%d.%d | Sent:%u | sndbuf:%u txDrop:%u rxAge:%ums disc:%u | dma:0x%08lX rxDrop:%u rbuRec:%u txErr:%u smiErr:%u\r\n",
                    link_status ? "UP" : "DOWN",
                    tcp_client_get_state_str(),
                    (uint8_t)(g_netif.ip_addr.addr),
                    (uint8_t)(g_netif.ip_addr.addr >> 8),
                    (uint8_t)(g_netif.ip_addr.addr >> 16),
                    (uint8_t)(g_netif.ip_addr.addr >> 24),
-                   tcp_client_get_sent_count());
+                   (unsigned int)tcp_client_get_sent_count(),
+                   (unsigned int)tcp_client_get_sndbuf(),
+                   (unsigned int)tcp_client_get_tx_drop_count(),
+                   (unsigned int)tcp_client_get_last_rx_age_ms(),
+                   (unsigned int)tcp_client_get_disconnect_count(),
+                   (unsigned long)ENET_DMA_STAT,
+                   (unsigned int)eth_diag.rx_drop_cnt,
+                   (unsigned int)eth_diag.rx_rbu_recover_cnt,
+                   (unsigned int)eth_diag.tx_err_cnt,
+                   (unsigned int)eth_diag.smi_err_cnt);
         }
 
         /* 4. 自适应 FreeRTOS 任务调度 */
@@ -164,8 +175,8 @@ int main(void)
     /* 4.1 Initialize JSY-MK-1031 AC/DC Metering Module (USART1: PD5-TX, PD6-RX, 19200 8-N-1) */
     bsp_jsy_mk1031_init(JSY_MK1031_DEFAULT_BAUD);
 
-    /* 4.2 Initialize Shanhexing Thermocouple RS485 Module (USART5: PG14-TX, PG9-RX, 9600 8-N-1) */
-    bsp_rs485_tc_init(RS485_TC_DEFAULT_BAUD);
+    /* 4.2 Initialize Shanhexing Thermocouple RS485 Module (保留驱动代码，当前 PCB TX/RX 反接暂不启用) */
+    // bsp_rs485_tc_init(RS485_TC_DEFAULT_BAUD);
 
     /* 5. Initialize Speed Measurement Hardware Timer (TIMER1: PA15-IN1/CH0, PA3-IN2/CH3) */
     bsp_timer_init();
@@ -201,8 +212,8 @@ int main(void)
     /* Task_ElecSensor (Priority 3, 10Hz JSY-MK-1031 @ 19200bps + Pin Outer Loop) */
     jsy_mk1031_create_task(3);
 
-    /* Shanhexing Thermocouple RS485 Polling Task (Priority 3) */
-    rs485_tc_create_test_task(3);
+    /* Shanhexing Thermocouple RS485 Polling Task (保留任务代码，当前 PCB TX/RX 反接暂不启用) */
+    // rs485_tc_create_test_task(3);
 
     /* LED Heartbeat Task (Priority 2, Stack 256) */
     xTaskCreate(app_task_led, "LEDTask", 256, NULL, 2, NULL);

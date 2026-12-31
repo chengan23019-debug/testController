@@ -18,6 +18,16 @@ static struct tcp_pcb *g_client_pcb = NULL;
 static tcp_client_state_t g_client_state = TCP_CLIENT_DISCONNECTED;
 static uint32_t g_last_reconnect_tick = 0;
 static uint32_t g_reconnect_backoff_ms = 1000U;
+static uint32_t g_pcb_gen = 1U;
+static uint32_t g_connect_start_tick = 0U;
+static uint32_t g_last_rx_tick = 0U;
+static uint32_t g_tx_stall_start_tick = 0U;
+static uint32_t g_tx_drop_count = 0U;
+static uint32_t g_disconnect_count = 0U;
+static uint32_t g_last_tx_err_log_tick = 0U;
+
+#define TCP_CLIENT_CONNECT_TIMEOUT_MS   5000U
+#define TCP_CLIENT_TX_STALL_TIMEOUT_MS  5000U
 
 static struct ip_addr g_server_ip;
 static uint16_t g_server_port = TCP_CLIENT_DEFAULT_SERVER_PORT;
@@ -31,6 +41,43 @@ static err_t app_tcp_client_connected(void *arg, struct tcp_pcb *tpcb, err_t err
 static err_t app_tcp_client_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err);
 static void  app_tcp_client_error(void *arg, err_t err);
 static err_t app_tcp_client_sent(void *arg, struct tcp_pcb *tpcb, u16_t len);
+
+static void tcp_client_detach_callbacks(struct tcp_pcb *pcb)
+{
+    if (pcb != NULL) {
+        tcp_arg(pcb, NULL);
+        tcp_recv(pcb, NULL);
+        tcp_err(pcb, NULL);
+        tcp_sent(pcb, NULL);
+    }
+}
+
+static void tcp_client_abort_current(const char *reason, tcp_client_state_t next_state)
+{
+    uint32_t now = sys_now();
+    uint16_t sndbuf = (g_client_pcb != NULL) ? tcp_sndbuf(g_client_pcb) : 0U;
+    uint32_t rx_age = (g_last_rx_tick != 0U) ? (now - g_last_rx_tick) : 0U;
+
+    g_disconnect_count++;
+    printf("[TCP Client] Disconnect (%s) | state=%s sndbuf=%u rxAge=%ums txDrop=%u disc=%u\r\n",
+           reason,
+           tcp_client_get_state_str(),
+           (unsigned int)sndbuf,
+           (unsigned int)rx_age,
+           (unsigned int)g_tx_drop_count,
+           (unsigned int)g_disconnect_count);
+
+    if (g_client_pcb != NULL) {
+        struct tcp_pcb *pcb = g_client_pcb;
+        g_client_pcb = NULL;
+        tcp_client_detach_callbacks(pcb);
+        tcp_abort(pcb);
+    }
+    g_pcb_gen++;
+    g_tx_stall_start_tick = 0U;
+    g_client_state = next_state;
+    g_last_reconnect_tick = now;
+}
 
 /*!
     \brief      Initialize TCP Client Configuration
@@ -83,10 +130,10 @@ void tcp_client_set_server(uint8_t ip0, uint8_t ip1, uint8_t ip2, uint8_t ip3, u
 
     /* If currently connected or connecting, disconnect to reconnect to new server */
     if (g_client_pcb != NULL) {
-        tcp_abort(g_client_pcb);
-        g_client_pcb = NULL;
+        tcp_client_abort_current("server_changed", TCP_CLIENT_DISCONNECTED);
+    } else {
+        g_client_state = TCP_CLIENT_DISCONNECTED;
     }
-    g_client_state = TCP_CLIENT_DISCONNECTED;
     g_reconnect_backoff_ms = 1000U;
     g_last_reconnect_tick = sys_now() - g_reconnect_backoff_ms;
 }
@@ -98,14 +145,32 @@ static err_t app_tcp_client_connected(void *arg, struct tcp_pcb *tpcb, err_t err
 {
     uint8_t reg_buf[64];
     uint32_t reg_len;
-    (void)arg;
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+
+    if ((gen != g_pcb_gen) || (tpcb != g_client_pcb)) {
+        printf("[TCP Client] Ignored stale connected cb (gen=%u cur=%u)\r\n",
+               (unsigned int)gen, (unsigned int)g_pcb_gen);
+        tcp_client_detach_callbacks(tpcb);
+        tcp_abort(tpcb);
+        return ERR_ABRT;
+    }
 
     if (err == ERR_OK) {
         g_client_state = TCP_CLIENT_CONNECTED;
         g_reconnect_backoff_ms = 1000U;
+        g_last_rx_tick = sys_now();
+        g_tx_stall_start_tick = 0U;
 
         /* 核心优化 1: 立即彻底禁用 Nagle 算法，消除 40ms~200ms 的推流抖动 */
         tcp_nagle_disable(tpcb);
+
+        /* 开启 TCP Keepalive (5s 空闲后每 1s 探测 3 次，快速感知半开断连) */
+        tpcb->so_options |= SOF_KEEPALIVE;
+#if LWIP_TCP_KEEPALIVE
+        tpcb->keep_idle  = 5000U;
+        tpcb->keep_intvl = 1000U;
+        tpcb->keep_cnt   = 3U;
+#endif
 
         /* 注册接收、错误及发送确认回调 */
         tcp_recv(tpcb, app_tcp_client_recv);
@@ -123,16 +188,17 @@ static err_t app_tcp_client_connected(void *arg, struct tcp_pcb *tpcb, err_t err
             }
         }
 
-        printf("[TCP Client] Connected to Center Server (%d.%d.%d.%d:%d) successfully! (Nagle Disabled)\r\n",
+        printf("[TCP Client] Connected to Center Server (%d.%d.%d.%d:%d) successfully! (Nagle Off, Keepalive On, gen=%u)\r\n",
                (uint8_t)(g_server_ip.addr),
                (uint8_t)(g_server_ip.addr >> 8),
                (uint8_t)(g_server_ip.addr >> 16),
                (uint8_t)(g_server_ip.addr >> 24),
-               g_server_port);
+               g_server_port,
+               (unsigned int)gen);
     } else {
         printf("[TCP Client] Connection failed callback with err = %d\r\n", err);
-        g_client_state = TCP_CLIENT_RETRY_WAIT;
-        g_last_reconnect_tick = sys_now();
+        tcp_client_abort_current("connect_cb_err", TCP_CLIENT_RETRY_WAIT);
+        return ERR_ABRT;
     }
 
     return ERR_OK;
@@ -148,10 +214,19 @@ static err_t app_tcp_client_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p
     uint8_t *payload_ptr;
     struct pbuf *q;
     u16_t i;
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
 
-    (void)arg;
+    if ((gen != g_pcb_gen) || (tpcb != g_client_pcb)) {
+        if (p != NULL) {
+            pbuf_free(p);
+        }
+        tcp_client_detach_callbacks(tpcb);
+        tcp_close(tpcb);
+        return ERR_OK;
+    }
 
     if (p != NULL) {
+        g_last_rx_tick = sys_now();
         tcp_recved(tpcb, p->tot_len);
 
         /* 逐 pbuf 链、逐字节传入二进制协议状态机解析 */
@@ -165,8 +240,9 @@ static err_t app_tcp_client_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p
                                             ack_buf, &ack_len);
 
                     if (ack_len > 0U && tcp_sndbuf(tpcb) >= ack_len) {
-                        tcp_write(tpcb, ack_buf, (u16_t)ack_len, TCP_WRITE_FLAG_COPY);
-                        tcp_output(tpcb);
+                        if (tcp_write(tpcb, ack_buf, (u16_t)ack_len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                            tcp_output(tpcb);
+                        }
                     }
                 }
             }
@@ -174,11 +250,14 @@ static err_t app_tcp_client_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p
 
         pbuf_free(p);
     } else if (err == ERR_OK) {
-        /* Center server closed connection */
-        printf("[TCP Client] Center Server closed connection.\r\n");
-        if (g_client_pcb == tpcb) {
-            g_client_pcb = NULL;
-        }
+        /* Center server closed connection (FIN) - detach callbacks before tcp_close! */
+        g_disconnect_count++;
+        printf("[TCP Client] Center Server closed connection (FIN, gen=%u, disc=%u).\r\n",
+               (unsigned int)gen, (unsigned int)g_disconnect_count);
+        tcp_client_detach_callbacks(tpcb);
+        g_client_pcb = NULL;
+        g_pcb_gen++;
+        g_tx_stall_start_tick = 0U;
         g_client_state = TCP_CLIENT_RETRY_WAIT;
         g_last_reconnect_tick = sys_now();
         return tcp_close(tpcb);
@@ -192,9 +271,25 @@ static err_t app_tcp_client_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p
 */
 static void app_tcp_client_error(void *arg, err_t err)
 {
-    (void)arg;
-    printf("[TCP Client] TCP Error occurred (err = %d). Entering retry wait state.\r\n", err);
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    uint32_t rx_age = (g_last_rx_tick != 0U) ? (sys_now() - g_last_rx_tick) : 0U;
+
+    if (gen != g_pcb_gen) {
+        printf("[TCP Client] Ignored stale PCB error (err=%d, gen=%u != cur=%u)\r\n",
+               err, (unsigned int)gen, (unsigned int)g_pcb_gen);
+        return;
+    }
+
+    g_disconnect_count++;
+    printf("[TCP Client] TCP Error occurred (err=%d, gen=%u, rxAge=%ums, txDrop=%u, disc=%u). Entering retry wait.\r\n",
+           err,
+           (unsigned int)gen,
+           (unsigned int)rx_age,
+           (unsigned int)g_tx_drop_count,
+           (unsigned int)g_disconnect_count);
     g_client_pcb = NULL;
+    g_pcb_gen++;
+    g_tx_stall_start_tick = 0U;
     g_client_state = TCP_CLIENT_RETRY_WAIT;
     g_last_reconnect_tick = sys_now();
 }
@@ -223,11 +318,8 @@ void tcp_client_app_poll(void)
     /* 前置核心门禁: 必须在成功获取到合法本地 IP (非 0.0.0.0) 且网线处于 Link UP 时才允许发起 TCP 连接 */
     if (g_netif.ip_addr.addr == 0 || !netif_is_link_up(&g_netif)) {
         if (g_client_state != TCP_CLIENT_DISCONNECTED) {
-            if (g_client_pcb != NULL) {
-                tcp_abort(g_client_pcb);
-                g_client_pcb = NULL;
-            }
-            g_client_state = TCP_CLIENT_DISCONNECTED;
+            tcp_client_abort_current((g_netif.ip_addr.addr == 0) ? "ip_lost" : "link_down",
+                                     TCP_CLIENT_DISCONNECTED);
         }
         return;
     }
@@ -246,19 +338,26 @@ void tcp_client_app_poll(void)
                 }
 
                 if (g_client_pcb != NULL) {
+                    tcp_client_detach_callbacks(g_client_pcb);
                     tcp_abort(g_client_pcb);
                     g_client_pcb = NULL;
                 }
 
                 g_client_pcb = tcp_new();
                 if (g_client_pcb != NULL) {
+                    g_pcb_gen++;
                     g_client_state = TCP_CLIENT_CONNECTING;
+                    g_connect_start_tick = now;
+                    tcp_arg(g_client_pcb, (void *)(uintptr_t)g_pcb_gen);
                     tcp_err(g_client_pcb, app_tcp_client_error);
 
                     /* 主动发起 TCP 握手 */
                     err = tcp_connect(g_client_pcb, &g_server_ip, g_server_port, app_tcp_client_connected);
                     if (err != ERR_OK) {
                         printf("[TCP Client] tcp_connect initiation returned err = %d\r\n", err);
+                        tcp_client_detach_callbacks(g_client_pcb);
+                        tcp_abort(g_client_pcb);
+                        g_client_pcb = NULL;
                         g_client_state = TCP_CLIENT_RETRY_WAIT;
                     }
                 } else {
@@ -268,11 +367,18 @@ void tcp_client_app_poll(void)
             break;
 
         case TCP_CLIENT_CONNECTING:
-            /* Connecting in progress, timeout handled by tcp_tmr / tcp_err */
+            if ((now - g_connect_start_tick) >= TCP_CLIENT_CONNECT_TIMEOUT_MS) {
+                tcp_client_abort_current("connect_timeout", TCP_CLIENT_RETRY_WAIT);
+            }
             break;
 
         case TCP_CLIENT_CONNECTED:
-            /* Connection established and healthy */
+            if ((g_client_pcb == NULL) || (g_client_pcb->state != ESTABLISHED)) {
+                tcp_client_abort_current("pcb_not_established", TCP_CLIENT_RETRY_WAIT);
+            } else if ((g_tx_stall_start_tick != 0U) &&
+                       ((now - g_tx_stall_start_tick) >= TCP_CLIENT_TX_STALL_TIMEOUT_MS)) {
+                tcp_client_abort_current("tx_stalled_5s", TCP_CLIENT_RETRY_WAIT);
+            }
             break;
 
         default:
@@ -305,12 +411,36 @@ void tcp_client_send_telemetry(void)
     tx_len = proto_bin_pack_telemetry(g_telemetry_seq++, &snap, tx_buf, sizeof(tx_buf));
 
     if (tx_len > 0U) {
-        if (tcp_sndbuf(g_client_pcb) >= tx_len) {
+        u16_t avail = tcp_sndbuf(g_client_pcb);
+        if (avail >= tx_len) {
             err = tcp_write(g_client_pcb, tx_buf, (u16_t)tx_len, TCP_WRITE_FLAG_COPY);
             if (err == ERR_OK) {
                 /* 立即刷出，通知以太网 DMA 零延迟发送 */
                 tcp_output(g_client_pcb);
                 g_telemetry_sent_count++;
+                g_tx_stall_start_tick = 0U;
+            } else {
+                uint32_t now = sys_now();
+                g_tx_drop_count++;
+                if (g_tx_stall_start_tick == 0U) {
+                    g_tx_stall_start_tick = now;
+                }
+                if ((now - g_last_tx_err_log_tick) >= 1000U) {
+                    g_last_tx_err_log_tick = now;
+                    printf("[TCP Client] tcp_write failed (err=%d, sndbuf=%u, txDrop=%u)\r\n",
+                           err, (unsigned int)avail, (unsigned int)g_tx_drop_count);
+                }
+            }
+        } else {
+            uint32_t now = sys_now();
+            g_tx_drop_count++;
+            if (g_tx_stall_start_tick == 0U) {
+                g_tx_stall_start_tick = now;
+            }
+            if ((now - g_last_tx_err_log_tick) >= 1000U) {
+                g_last_tx_err_log_tick = now;
+                printf("[TCP Client] sndbuf full (avail=%u < %u, txDrop=%u)\r\n",
+                       (unsigned int)avail, (unsigned int)tx_len, (unsigned int)g_tx_drop_count);
             }
         }
     }
@@ -322,6 +452,32 @@ void tcp_client_send_telemetry(void)
 uint32_t tcp_client_get_sent_count(void)
 {
     return g_telemetry_sent_count;
+}
+
+uint16_t tcp_client_get_sndbuf(void)
+{
+    if (g_client_state == TCP_CLIENT_CONNECTED && g_client_pcb != NULL) {
+        return tcp_sndbuf(g_client_pcb);
+    }
+    return 0U;
+}
+
+uint32_t tcp_client_get_tx_drop_count(void)
+{
+    return g_tx_drop_count;
+}
+
+uint32_t tcp_client_get_last_rx_age_ms(void)
+{
+    if (g_client_state != TCP_CLIENT_CONNECTED || g_last_rx_tick == 0U) {
+        return 0U;
+    }
+    return (sys_now() - g_last_rx_tick);
+}
+
+uint32_t tcp_client_get_disconnect_count(void)
+{
+    return g_disconnect_count;
 }
 
 /*!

@@ -32,6 +32,8 @@ extern "C" {
 #define CMD_SET_PID               0x12U  /* PC -> MCU: 动态下发指定环路 PID 参数 */
 #define CMD_SET_SAFETY            0x13U  /* PC -> MCU: 下发安全红线与心跳超时 */
 #define CMD_SYS_CTRL              0x14U  /* PC -> MCU: 1=软件急停, 2=清故障锁, 3=扭矩去皮 */
+#define CMD_CAL_TORQUE            0x15U  /* PC -> MCU: 扭矩标定 (0=按标准扭矩两点标定, 1=直接设置gain) */
+#define CMD_SET_DAC               0x16U  /* PC -> MCU: 设置指定 DAC 通道12位原始码值 (默认 PA4/DAC0_OUT0) */
 #define CMD_OTA_BEGIN             0x20U  /* PC -> MCU: 开始以太网 OTA (total_size, crc32) */
 #define CMD_OTA_DATA              0x21U  /* PC -> MCU: 固件分片数据 (offset, data[N]) */
 #define CMD_OTA_END               0x22U  /* PC -> MCU: 结束 OTA 并校验重启 */
@@ -100,6 +102,18 @@ typedef struct {
 typedef struct {
     uint8_t  action;
 } proto_sys_ctrl_payload_t;
+
+/* 扭矩标定载荷 (Cmd 0x15, 5 Bytes) */
+typedef struct {
+    uint8_t  cal_mode;  /* 0: value为标准扭矩(N.m), 下位机按当前mV与零点自动算gain; 1: value直接为torque_gain(N.m/mV) */
+    float    value;
+} proto_cal_torque_payload_t;
+
+/* DAC 12位原始码值设置载荷 (Cmd 0x16, 3 Bytes) */
+typedef struct {
+    uint8_t  channel;    /* 0: DAC0_OUT0 (PA4), 1: DAC0_OUT1 (PA5) */
+    uint16_t raw_value;  /* 12 位原始寄存器值 (0 ~ 4095) */
+} proto_set_dac_payload_t;
 
 /* OTA 开始载荷 (Cmd 0x20, 8 Bytes) */
 typedef struct {

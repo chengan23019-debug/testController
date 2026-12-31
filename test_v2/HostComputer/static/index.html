@@ -65,7 +65,7 @@
       <div class="kpi-card">
         <div class="kpi-label">机械扭矩 (Torque)</div>
         <div class="kpi-value" id="valTorque">--</div>
-        <div class="kpi-unit">N·m</div>
+        <div class="kpi-unit">N·m <span id="valTorquePga" style="font-size:11px; color:#8b949e; margin-left:6px;">PGA: --</span></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">电机转速 (Speed)</div>
@@ -132,6 +132,7 @@
             <button class="tab active" data-tab="tabControl">运行控制</button>
             <button class="tab" data-tab="tabPid">PID 整定</button>
             <button class="tab" data-tab="tabSafety">安全红线</button>
+            <button class="tab" data-tab="tabCal">扭矩标定</button>
             <button class="tab" data-tab="tabOta">OTA 升级</button>
           </div>
 
@@ -191,6 +192,35 @@
               <div class="btn-row">
                 <button type="button" class="btn btn-secondary btn-sm" id="btnElecAc" title="切换下位机为交流测量模式">交流测量 (AC)</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnElecDc" title="切换下位机为直流测量模式">直流测量 (DC)</button>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+            <div class="io-section">
+              <span class="section-title">DAC2 精确输出设置 (PA5, 12-bit: 0 ~ 4095 ≈ 0 ~ 3.300 V)</span>
+              <div class="form-grid">
+                <div class="field-row">
+                  <div class="field">
+                    <label for="dac1Raw">12 位原始码值 (0 ~ 4095)</label>
+                    <input type="number" step="1" min="0" max="4095" id="dac1Raw" value="0" />
+                  </div>
+                  <div class="field">
+                    <label for="dac1Voltage">换算参考电压 (V, 按 3.3V)</label>
+                    <input type="number" step="0.001" min="0" max="3.3" id="dac1Voltage" value="0.000" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="dac1Slider">快速调节 (码值 <span id="dac1SliderLabel">0</span> / ≈ <span id="dac1SliderVolt">0.000</span> V)</label>
+                  <input type="range" step="1" min="0" max="4095" id="dac1Slider" value="0" />
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnDac1Dec">-1 码值 (约 -0.8mV)</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnDac1Inc">+1 码值 (约 +0.8mV)</button>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnSetDac1">下发 DAC2 码值</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnZeroDac1">归零 (0)</button>
+                </div>
               </div>
             </div>
           </div>
@@ -272,7 +302,37 @@
             </form>
           </div>
 
-          <!-- Tab 4: Ethernet OTA -->
+          <!-- Tab 4: Torque Calibration -->
+          <div class="tab-body" id="tabCal">
+            <div class="form-grid">
+              <div class="field-row">
+                <div class="field">
+                  <label for="calBarLen">校准杆总长 (m, 对称居中)</label>
+                  <input type="number" step="any" id="calBarLen" value="1.0" min="0.01" />
+                </div>
+                <div class="field">
+                  <label for="calWeightN">砝码重力 (N)</label>
+                  <input type="number" step="any" id="calWeightN" value="10" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="calStdTorque">标准扭矩 = 砝码 × (杆总长/2) (N·m)</label>
+                <input type="number" step="0.0001" id="calStdTorque" value="5.0000" />
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-secondary" id="btnCalTare">1. 空载去皮归零</button>
+                <button type="button" class="btn btn-primary" id="btnCalStd">2. 下发标准扭矩标定</button>
+              </div>
+              <div class="divider"></div>
+              <div class="field">
+                <label for="calDirectGain">直接下发计量斜率 torque_gain (N·m / mV)</label>
+                <input type="number" step="any" id="calDirectGain" value="1.0" />
+              </div>
+              <button type="button" class="btn btn-secondary" id="btnCalDirect">直接下发 torque_gain (存Flash)</button>
+            </div>
+          </div>
+
+          <!-- Tab 5: Ethernet OTA -->
           <div class="tab-body" id="tabOta">
             <div class="form-grid">
               <div class="field">
@@ -300,6 +360,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=20261218b"></script>
+  <script src="/static/app.js?v=20261224d"></script>
 </body>
 </html>

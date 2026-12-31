@@ -6,7 +6,7 @@
 #include "task.h"
 
 /* Global state tracking for CS1237 */
-static cs1237_pga_t   sg_current_pga   = CS1237_PGA_128X;
+static volatile cs1237_pga_t sg_current_pga = CS1237_PGA_64X;
 static cs1237_speed_t sg_current_speed = CS1237_SPEED_640HZ;
 static cs1237_ch_t    sg_current_ch    = CS1237_CH_A;
 static cs1237_vref_t  sg_current_vref  = CS1237_VREF_ON;
@@ -19,11 +19,37 @@ static volatile uint32_t sg_cs1237_isr_count = 0;
 static volatile int32_t  sg_cs1237_last_raw  = 0;
 static uint8_t           sg_cs1237_init_reg  = 0;
 
-/* 160Hz 控制环 4 点去尖峰均值与任务通知 */
+/* 动态量程 (Auto-Range) 状态机 (当前暂时锁定 64x 观察效果) */
+static volatile uint8_t  sg_auto_range_en    = 0U;
+static uint8_t           sg_settle_skip      = 0U;
+static uint8_t           sg_range_down_cnt   = 0U;
+static uint8_t           sg_range_up_cnt     = 0U;
+
+/* 160Hz 控制环 (4点去极值 + 4点25ms滑窗) 与 100ms 自适应工频陷波显示/标定滤波 (均为物理 mV) */
+#define CS1237_CTRL_WIN_SIZE     4U     /* 4 * 6.25ms = 25ms, 兼顾 PID 响应与抗噪 */
+#define CS1237_STABLE_WIN_SIZE   16U    /* 16 * 6.25ms = 100.0ms = 5x50Hz / 6x60Hz 精确陷波 */
+#define CS1237_STEP_THRESH_MV    0.015f /* 突变快跟踪阈值 (mV): 超过此值连续2帧立即重置滤波窗口 */
+#define CS1237_STABLE_EMA_ALPHA  0.08f  /* 稳态附加一阶低通系数: 进一步压制第4位小数抖动 */
+#define CS1237_ZERO_CLAMP_IN_NM  0.0010f /* 进入零点死区阈值 (N.m): 低于此值稳稳显示 0.0000 */
+#define CS1237_ZERO_CLAMP_OUT_NM 0.0015f /* 退出零点死区阈值 (N.m): 滞回防临界抖动 */
+
 static TaskHandle_t      sg_ctrl_task_handle = NULL;
-static int32_t           sg_4pt_window[4]    = {0};
+static float             sg_4pt_mv[4]        = {0.0f};
 static uint8_t           sg_4pt_idx          = 0U;
-static volatile int32_t  sg_160hz_avg_raw    = 0;
+
+static float             sg_ctrl_mv_buf[CS1237_CTRL_WIN_SIZE]     = {0.0f};
+static uint8_t           sg_ctrl_mv_idx      = 0U;
+static uint8_t           sg_ctrl_mv_cnt      = 0U;
+static double            sg_ctrl_mv_sum      = 0.0;
+static volatile float    sg_160hz_avg_mv     = 0.0f;
+
+static float             sg_stable_mv_buf[CS1237_STABLE_WIN_SIZE] = {0.0f};
+static uint8_t           sg_stable_mv_idx    = 0U;
+static uint8_t           sg_stable_mv_cnt    = 0U;
+static double            sg_stable_mv_sum    = 0.0;
+static volatile float    sg_stable_avg_mv    = 0.0f;
+static uint8_t           sg_step_fast_cnt    = 0U;
+static uint8_t           sg_zero_clamped     = 0U;
 
 /* Clock delay helper */
 static void cs1237_delay_us(uint32_t us)
@@ -67,8 +93,9 @@ static void cs1237_dout_as_output(void)
 static uint8_t cs1237_wait_drdy_low(uint32_t timeout_ms)
 {
     uint32_t max_us = timeout_ms * 1000U;
-    if (max_us > 1000U) {
-        max_us = 1000U; /* Cap timeout to 1ms to prevent task starvation */
+    /* 调度器未启动(初始化阶段)允许完整等待，避免 CS1237 上电默认 10Hz(100ms) 时 1ms 超时导致 640Hz 写入失败 */
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED && max_us > 20000U) {
+        max_us = 20000U;
     }
     while (CS1237_DOUT_R() == SET) {
         if (max_us < 5U) {
@@ -105,11 +132,11 @@ void cs1237_init(void)
     CS1237_CLK_L();
     cs1237_delay_us(2000); /* Delay 2ms for startup/wake-up stabilization */
 
-    /* Wait up to 50ms for chip power-up conversion completion */
-    (void)cs1237_wait_drdy_low(50U);
+    /* Wait up to 400ms for chip power-up conversion completion (default 10Hz = 100ms/frame) */
+    (void)cs1237_wait_drdy_low(400U);
 
-    /* Default configuration: PGA 128X, 640Hz (Doc requirement), Channel A, VREF On */
-    cs1237_configure(CS1237_PGA_128X, CS1237_SPEED_640HZ, CS1237_CH_A, CS1237_VREF_ON);
+    /* Default configuration: PGA 64X, 640Hz, Channel A, VREF On */
+    cs1237_configure(CS1237_PGA_64X, CS1237_SPEED_640HZ, CS1237_CH_A, CS1237_VREF_ON);
 
     /* Read back configuration register before enabling EXTI (expected: 0x2C) */
     sg_cs1237_init_reg = cs1237_read_reg();
@@ -232,19 +259,120 @@ void cs1237_register_ctrl_task(void *task_handle)
     sg_ctrl_task_handle = (TaskHandle_t)task_handle;
 }
 
+void cs1237_set_auto_range(uint8_t enable)
+{
+    sg_auto_range_en = enable ? 1U : 0U;
+}
+
+uint8_t cs1237_get_auto_range(void)
+{
+    return sg_auto_range_en;
+}
+
 float cs1237_get_latest_mv(void)
 {
-    int32_t raw;
+    float mv;
     exti_interrupt_disable(CS1237_EXTI_LINE);
-    raw = sg_160hz_avg_raw;
+    mv = sg_160hz_avg_mv;
     exti_interrupt_enable(CS1237_EXTI_LINE);
-    return cs1237_raw_to_voltage_mv(raw, sg_current_pga, 3.3f);
+    return mv;
+}
+
+float cs1237_get_stable_mv(void)
+{
+    float mv;
+    exti_interrupt_disable(CS1237_EXTI_LINE);
+    mv = sg_stable_avg_mv;
+    exti_interrupt_enable(CS1237_EXTI_LINE);
+    return mv;
 }
 
 float cs1237_get_160hz_torque_nm(float zero_mv, float gain)
 {
     float mv = cs1237_get_latest_mv();
     return (mv - zero_mv) * gain;
+}
+
+float cs1237_get_stable_torque_nm(float zero_mv, float gain)
+{
+    float mv = cs1237_get_stable_mv();
+    float torque_nm = (mv - zero_mv) * gain;
+    float abs_t = (torque_nm < 0.0f) ? -torque_nm : torque_nm;
+
+    /* 零点滞回死区: 去皮后消除第 4 位小数热噪声残余抖动，稳定归 0.0000 */
+    if (sg_zero_clamped != 0U) {
+        if (abs_t >= CS1237_ZERO_CLAMP_OUT_NM) {
+            sg_zero_clamped = 0U;
+        } else {
+            return 0.0f;
+        }
+    } else {
+        if (abs_t <= CS1237_ZERO_CLAMP_IN_NM) {
+            sg_zero_clamped = 1U;
+            return 0.0f;
+        }
+    }
+    return torque_nm;
+}
+
+/**
+ * @brief 在 ISR 中紧接第 27 脉冲之后续发第 28~46 脉冲写入配置寄存器 (无缝切 PGA)
+ */
+static void cs1237_write_reg_tail_isr(uint8_t reg_val)
+{
+    int i;
+    uint8_t cmd = CS1237_CMD_WRITE;
+
+    cs1237_dout_as_output();
+    CS1237_DOUT_L();
+
+    /* 脉冲 28, 29 */
+    for (i = 0; i < 2; i++) {
+        CS1237_CLK_H();
+        cs1237_delay_us(1);
+        CS1237_CLK_L();
+        cs1237_delay_us(1);
+    }
+
+    /* 脉冲 30~36: 7-bit WRITE 命令 (0x65) */
+    for (i = 0; i < 7; i++) {
+        CS1237_CLK_H();
+        if ((cmd >> (6 - i)) & 0x01U) {
+            CS1237_DOUT_H();
+        } else {
+            CS1237_DOUT_L();
+        }
+        cs1237_delay_us(1);
+        CS1237_CLK_L();
+        cs1237_delay_us(1);
+    }
+
+    /* 脉冲 37 */
+    CS1237_CLK_H();
+    cs1237_delay_us(1);
+    CS1237_CLK_L();
+    cs1237_delay_us(1);
+
+    /* 脉冲 38~45: 8-bit 寄存器值 */
+    for (i = 0; i < 8; i++) {
+        CS1237_CLK_H();
+        if ((reg_val >> (7 - i)) & 0x01U) {
+            CS1237_DOUT_H();
+        } else {
+            CS1237_DOUT_L();
+        }
+        cs1237_delay_us(1);
+        CS1237_CLK_L();
+        cs1237_delay_us(1);
+    }
+
+    /* 脉冲 46 */
+    CS1237_CLK_H();
+    cs1237_delay_us(1);
+    CS1237_CLK_L();
+    cs1237_delay_us(1);
+
+    cs1237_dout_as_input();
 }
 
 /**
@@ -254,11 +382,16 @@ void cs1237_exti_isr(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     int32_t raw;
-    int32_t min_v, max_v, sum_v;
+    int32_t abs_raw;
+    float sample_mv;
+    float min_v, max_v, sum_v, mv_160;
+    cs1237_pga_t target_pga;
+    uint8_t pga_changed;
+    uint8_t reg_val;
     uint8_t i;
 
     if (RESET != exti_interrupt_flag_get(CS1237_EXTI_LINE)) {
-        /* 1. 立即暂时关闭 EXTI 中断，防止在移位读取 24bit 数据时 DOUT 引脚跳变产生 EXTI 嵌套中断风暴 */
+        /* 1. 立即暂时关闭 EXTI 中断，防止移位读取/写寄存器期间 DOUT 跳变产生中断风暴 */
         exti_interrupt_disable(CS1237_EXTI_LINE);
         exti_interrupt_flag_clear(CS1237_EXTI_LINE);
 
@@ -266,31 +399,162 @@ void cs1237_exti_isr(void)
             raw = cs1237_read_27pulse_fast();
             sg_cs1237_last_raw = raw;
             sg_cs1237_isr_count++;
-            torque_filter_push_isr(raw);
 
-            /* 4 点去尖峰均值 (640Hz -> 160Hz) 并唤醒 Task_Control */
-            sg_4pt_window[sg_4pt_idx++] = raw;
-            if (sg_4pt_idx >= 4U) {
-                sg_4pt_idx = 0U;
-                min_v = sg_4pt_window[0];
-                max_v = sg_4pt_window[0];
-                sum_v = sg_4pt_window[0];
-                for (i = 1U; i < 4U; i++) {
-                    int32_t v = sg_4pt_window[i];
-                    if (v < min_v) min_v = v;
-                    if (v > max_v) max_v = v;
-                    sum_v += v;
+            if (sg_settle_skip > 0U) {
+                /* 切档建立期: 丢弃过渡脏数据，保持上一次稳定滤波值 */
+                sg_settle_skip--;
+            } else {
+                sample_mv = cs1237_raw_to_voltage_mv(raw, sg_current_pga, 3.3f);
+                torque_filter_push_isr(raw);
+
+                /* 2. 动态自动量程状态机 (带滞回 + 连续帧防抖, 切档在 ISR 尾部无缝完成) */
+                if (sg_auto_range_en != 0U) {
+                    abs_raw = (raw < 0) ? -raw : raw;
+                    target_pga = sg_current_pga;
+                    pga_changed = 0U;
+
+                    if (abs_raw > 7500000) {
+                        sg_range_up_cnt = 0U;
+                        if (sg_range_down_cnt < 255U) {
+                            sg_range_down_cnt++;
+                        }
+                        if (sg_range_down_cnt >= 3U) {
+                            if (sg_current_pga == CS1237_PGA_128X) {
+                                target_pga = CS1237_PGA_64X;
+                                pga_changed = 1U;
+                            } else if (sg_current_pga == CS1237_PGA_64X) {
+                                target_pga = CS1237_PGA_2X;
+                                pga_changed = 1U;
+                            } else if (sg_current_pga == CS1237_PGA_2X) {
+                                target_pga = CS1237_PGA_1X;
+                                pga_changed = 1U;
+                            }
+                        }
+                    } else {
+                        sg_range_down_cnt = 0U;
+                        if ((sg_current_pga == CS1237_PGA_64X && abs_raw < 3200000) ||
+                            (sg_current_pga == CS1237_PGA_2X  && abs_raw < 180000)  ||
+                            (sg_current_pga == CS1237_PGA_1X  && abs_raw < 3200000)) {
+                            if (sg_range_up_cnt < 255U) {
+                                sg_range_up_cnt++;
+                            }
+                            if (sg_range_up_cnt >= 8U) {
+                                if (sg_current_pga == CS1237_PGA_64X) {
+                                    target_pga = CS1237_PGA_128X;
+                                    pga_changed = 1U;
+                                } else if (sg_current_pga == CS1237_PGA_2X) {
+                                    target_pga = CS1237_PGA_64X;
+                                    pga_changed = 1U;
+                                } else if (sg_current_pga == CS1237_PGA_1X) {
+                                    target_pga = CS1237_PGA_2X;
+                                    pga_changed = 1U;
+                                }
+                            }
+                        } else {
+                            sg_range_up_cnt = 0U;
+                        }
+                    }
+
+                    if (pga_changed != 0U) {
+                        reg_val = (uint8_t)(((sg_current_vref  & 0x01U) << 6) |
+                                            ((sg_current_speed & 0x03U) << 4) |
+                                            ((target_pga       & 0x03U) << 2) |
+                                            (sg_current_ch     & 0x03U));
+                        cs1237_write_reg_tail_isr(reg_val);
+                        sg_current_pga    = target_pga;
+                        sg_settle_skip    = 4U;
+                        sg_range_down_cnt = 0U;
+                        sg_range_up_cnt   = 0U;
+                    }
                 }
-                sg_160hz_avg_raw = (sum_v - min_v - max_v) / 2;
 
-                if (sg_ctrl_task_handle != NULL &&
-                    xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) {
-                    vTaskNotifyGiveFromISR(sg_ctrl_task_handle, &xHigherPriorityTaskWoken);
+                /* 3. 4 点去尖峰均值 (640Hz -> 160Hz, 物理 mV 域, 切档不跳变) */
+                sg_4pt_mv[sg_4pt_idx++] = sample_mv;
+                if (sg_4pt_idx >= 4U) {
+                    sg_4pt_idx = 0U;
+                    min_v = sg_4pt_mv[0];
+                    max_v = sg_4pt_mv[0];
+                    sum_v = sg_4pt_mv[0];
+                    for (i = 1U; i < 4U; i++) {
+                        float v = sg_4pt_mv[i];
+                        if (v < min_v) min_v = v;
+                        if (v > max_v) max_v = v;
+                        sum_v += v;
+                    }
+                    mv_160 = (sum_v - min_v - max_v) * 0.5f;
+
+                    /* 3a. 控制环 25ms 滑窗均值 (4点 @ 160Hz) */
+                    if (sg_ctrl_mv_cnt >= CS1237_CTRL_WIN_SIZE) {
+                        sg_ctrl_mv_sum -= (double)sg_ctrl_mv_buf[sg_ctrl_mv_idx];
+                    } else {
+                        sg_ctrl_mv_cnt++;
+                    }
+                    sg_ctrl_mv_buf[sg_ctrl_mv_idx] = mv_160;
+                    sg_ctrl_mv_sum += (double)mv_160;
+                    sg_ctrl_mv_idx = (uint8_t)((sg_ctrl_mv_idx + 1U) % CS1237_CTRL_WIN_SIZE);
+                    sg_160hz_avg_mv = (float)(sg_ctrl_mv_sum / (double)sg_ctrl_mv_cnt);
+
+                    /* 3b. 显示/标定 100ms 自适应工频陷波滑窗 (稳态强滤波, 突变<20ms秒跟) */
+                    if (sg_stable_mv_cnt > 0U) {
+                        float diff_mv = mv_160 - sg_stable_avg_mv;
+                        if (diff_mv < 0.0f) {
+                            diff_mv = -diff_mv;
+                        }
+                        if (diff_mv > CS1237_STEP_THRESH_MV) {
+                            sg_step_fast_cnt++;
+                            if (sg_step_fast_cnt >= 2U) {
+                                sg_stable_mv_buf[0] = mv_160;
+                                sg_stable_mv_sum    = (double)mv_160;
+                                sg_stable_mv_cnt    = 1U;
+                                sg_stable_mv_idx    = 1U;
+                                sg_stable_avg_mv    = mv_160;
+                                sg_step_fast_cnt    = 0U;
+                            } else {
+                                if (sg_stable_mv_cnt >= CS1237_STABLE_WIN_SIZE) {
+                                    sg_stable_mv_sum -= (double)sg_stable_mv_buf[sg_stable_mv_idx];
+                                } else {
+                                    sg_stable_mv_cnt++;
+                                }
+                                sg_stable_mv_buf[sg_stable_mv_idx] = mv_160;
+                                sg_stable_mv_sum += (double)mv_160;
+                                sg_stable_mv_idx = (uint8_t)((sg_stable_mv_idx + 1U) % CS1237_STABLE_WIN_SIZE);
+                                sg_stable_avg_mv = (float)(sg_stable_mv_sum / (double)sg_stable_mv_cnt);
+                            }
+                        } else {
+                            float boxcar_mv;
+                            sg_step_fast_cnt = 0U;
+                            if (sg_stable_mv_cnt >= CS1237_STABLE_WIN_SIZE) {
+                                sg_stable_mv_sum -= (double)sg_stable_mv_buf[sg_stable_mv_idx];
+                            } else {
+                                sg_stable_mv_cnt++;
+                            }
+                            sg_stable_mv_buf[sg_stable_mv_idx] = mv_160;
+                            sg_stable_mv_sum += (double)mv_160;
+                            sg_stable_mv_idx = (uint8_t)((sg_stable_mv_idx + 1U) % CS1237_STABLE_WIN_SIZE);
+                            boxcar_mv = (float)(sg_stable_mv_sum / (double)sg_stable_mv_cnt);
+                            if (sg_stable_mv_cnt >= CS1237_STABLE_WIN_SIZE) {
+                                sg_stable_avg_mv += CS1237_STABLE_EMA_ALPHA * (boxcar_mv - sg_stable_avg_mv);
+                            } else {
+                                sg_stable_avg_mv = boxcar_mv;
+                            }
+                        }
+                    } else {
+                        sg_stable_mv_buf[0] = mv_160;
+                        sg_stable_mv_sum    = (double)mv_160;
+                        sg_stable_mv_cnt    = 1U;
+                        sg_stable_mv_idx    = 1U;
+                        sg_stable_avg_mv    = mv_160;
+                    }
+
+                    if (sg_ctrl_task_handle != NULL &&
+                        xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) {
+                        vTaskNotifyGiveFromISR(sg_ctrl_task_handle, &xHigherPriorityTaskWoken);
+                    }
                 }
             }
         }
 
-        /* 2. 发送完 27 个脉冲后 DOUT 已释放为高电平，彻底清除期间产生的所有挂起标志并重新使能 */
+        /* 4. DOUT 已释放为高电平，彻底清除期间产生的所有挂起标志并重新使能 */
         exti_interrupt_flag_clear(CS1237_EXTI_LINE);
         exti_interrupt_enable(CS1237_EXTI_LINE);
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -368,8 +632,8 @@ void cs1237_write_reg(uint8_t reg_val)
     int i;
     uint8_t cmd = CS1237_CMD_WRITE;
 
-    /* 1. Wait for DOUT/DRDY to go LOW */
-    if (!cs1237_wait_drdy_low(20U)) {
+    /* 1. Wait for DOUT/DRDY to go LOW (allow up to 150ms when switching from 10Hz default) */
+    if (!cs1237_wait_drdy_low(150U)) {
         return; /* Timeout occurred */
     }
 

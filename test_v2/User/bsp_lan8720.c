@@ -4,12 +4,44 @@
 */
 
 #include "bsp_lan8720.h"
+#include "bsp_io.h"
 #include "systick.h"
 #include "lwipopts.h"
 
 /* Saved PHY Hardware Address */
 static uint16_t sg_phy_addr = LAN8720_DEFAULT_PHY_ADDR;
-static uint8_t sg_mac_address[6] = {0x00, 0x80, 0xE1, 0x00, 0x00, 0x01};
+static uint8_t sg_mac_address[6] = {0x02, 0x80, 0xE1, 0x00, 0x00, 0x01};
+static uint8_t sg_mac_initialized = 0U;
+static uint8_t sg_last_valid_link = 0U;
+static lan8720_diag_t sg_diag = {0U, 0U, 0U, 0U};
+
+/*!
+    \brief      Generate a unique locally administered unicast MAC address from MCU 96-bit UID
+*/
+static void lan8720_ensure_mac_init(void)
+{
+    uint32_t uid[3];
+    uint32_t hash1;
+    uint32_t hash2;
+
+    if (sg_mac_initialized != 0U) {
+        return;
+    }
+
+    bsp_io_get_mcu_uid(uid);
+    hash1 = uid[0] ^ uid[1] ^ uid[2];
+    hash2 = (uid[0] * 2654435761U) ^ ((uid[1] << 7) | (uid[1] >> 25)) ^ uid[2];
+
+    /* Bit0=0 (unicast), Bit1=1 (locally administered) */
+    sg_mac_address[0] = 0x02U;
+    sg_mac_address[1] = (uint8_t)((hash1 >> 24) & 0xFFU);
+    sg_mac_address[2] = (uint8_t)((hash1 >> 16) & 0xFFU);
+    sg_mac_address[3] = (uint8_t)((hash1 >> 8) & 0xFFU);
+    sg_mac_address[4] = (uint8_t)((hash1 ^ hash2) & 0xFFU);
+    sg_mac_address[5] = (uint8_t)((hash2 >> 16) & 0xFFU);
+
+    sg_mac_initialized = 1U;
+}
 
 /*!
     \brief      Read LAN8720/LAN8702 PHY register via SMI
@@ -243,7 +275,8 @@ int bsp_lan8720_init(void)
     /* Ensure LAN8720 PHY keeps Auto-Negotiation Enabled (BCR = 0x1000) */
     bsp_lan8720_write_phy_reg(sg_phy_addr, PHY_BCR, PHY_BCR_AUTONEG_ENABLE);
 
-    /* Set MAC Address 0 */
+    /* Set MAC Address 0 (unique per chip via 96-bit MCU UID) */
+    lan8720_ensure_mac_init();
     enet_mac_address_set(ENET_MAC_ADDRESS0, sg_mac_address);
     printf("[LAN8720 Driver] MAC Address set to %02X:%02X:%02X:%02X:%02X:%02X\r\n",
            sg_mac_address[0], sg_mac_address[1], sg_mac_address[2],
@@ -273,21 +306,80 @@ int bsp_lan8720_init(void)
 }
 
 /*!
-    \brief      Get Ethernet Cable Link Status
+    \brief      Get Ethernet Cable Link Status (SMI-error tolerant)
     \retval     1: Link UP, 0: Link DOWN
 */
 uint8_t bsp_lan8720_get_link_status(void)
 {
     uint16_t bsr = 0U;
+    ErrStatus st1;
+    ErrStatus st2;
 
     /* Read BSR twice because link status bit (Bit 2) is latch-low */
-    bsr = bsp_lan8720_read_phy_reg(sg_phy_addr, PHY_BSR);
-    bsr = bsp_lan8720_read_phy_reg(sg_phy_addr, PHY_BSR);
+    st1 = enet_phy_write_read(ENET_PHY_READ, sg_phy_addr, PHY_BSR, &bsr);
+    st2 = enet_phy_write_read(ENET_PHY_READ, sg_phy_addr, PHY_BSR, &bsr);
 
-    if (bsr & PHY_BSR_LINK_STATUS) {
-        return 1U;
-    } else {
-        return 0U;
+    if ((st1 != SUCCESS) || (st2 != SUCCESS) || (bsr == 0xFFFFU)) {
+        sg_diag.smi_err_cnt++;
+        return sg_last_valid_link;
+    }
+
+    sg_last_valid_link = (bsr & PHY_BSR_LINK_STATUS) ? 1U : 0U;
+    return sg_last_valid_link;
+}
+
+/*!
+    \brief      Synchronize GD32 ENET MAC speed & duplex with LAN8720 PHY SCSR
+*/
+void bsp_lan8720_sync_mac_speed_duplex(void)
+{
+    uint16_t scsr = 0U;
+    uint32_t mac_cfg;
+    uint32_t target_bits;
+    const char *mode_str;
+
+    if (enet_phy_write_read(ENET_PHY_READ, sg_phy_addr, PHY_SCSR, &scsr) != SUCCESS) {
+        sg_diag.smi_err_cnt++;
+        return;
+    }
+
+    switch (scsr & PHY_SCSR_SPEED_MASK) {
+        case PHY_SCSR_100FD:
+            target_bits = ENET_MAC_CFG_SPD | ENET_MAC_CFG_DPM;
+            mode_str = "100M-FD";
+            break;
+        case PHY_SCSR_100HD:
+            target_bits = ENET_MAC_CFG_SPD;
+            mode_str = "100M-HD";
+            break;
+        case PHY_SCSR_10FD:
+            target_bits = ENET_MAC_CFG_DPM;
+            mode_str = "10M-FD";
+            break;
+        case PHY_SCSR_10HD:
+            target_bits = 0U;
+            mode_str = "10M-HD";
+            break;
+        default:
+            return;
+    }
+
+    mac_cfg = ENET_MAC_CFG;
+    if ((mac_cfg & (ENET_MAC_CFG_SPD | ENET_MAC_CFG_DPM)) != target_bits) {
+        mac_cfg &= ~(ENET_MAC_CFG_SPD | ENET_MAC_CFG_DPM);
+        mac_cfg |= target_bits;
+        ENET_MAC_CFG = mac_cfg;
+        printf("[LAN8720 Driver] MAC speed/duplex synced to %s (SCSR=0x%04X)\r\n", mode_str, scsr);
+    }
+}
+
+/*!
+    \brief      Get diagnostic counters for Ethernet DMA & PHY
+*/
+void bsp_lan8720_get_diag(lan8720_diag_t *out_diag)
+{
+    if (out_diag != NULL) {
+        *out_diag = sg_diag;
     }
 }
 
@@ -319,44 +411,71 @@ int bsp_lan8720_send_packet(uint8_t *p_buf, uint16_t len)
     }
 
     if (SUCCESS == enet_frame_transmit(p_buf, (uint32_t)len)) {
-        // printf("[ETH DMA] Transmitted %d bytes\r\n", len);
         return LAN8720_OK;
-    } else {
-        return LAN8720_ERROR;
+    }
+
+    /* Kick TxDMA if suspended and retry once */
+    if ((ENET_DMA_STAT & (ENET_DMA_STAT_TBU | ENET_DMA_STAT_TU)) != 0U) {
+        ENET_DMA_STAT = (ENET_DMA_STAT_TBU | ENET_DMA_STAT_TU);
+        ENET_DMA_TPEN = 0U;
+    }
+    if (SUCCESS == enet_frame_transmit(p_buf, (uint32_t)len)) {
+        return LAN8720_OK;
+    }
+
+    sg_diag.tx_err_cnt++;
+    return LAN8720_ERROR;
+}
+
+static void lan8720_resume_rxdma_if_needed(void)
+{
+    uint32_t dma_stat = ENET_DMA_STAT;
+    if ((dma_stat & (ENET_DMA_STAT_RBU | ENET_DMA_STAT_RO)) != 0U) {
+        ENET_DMA_STAT = (ENET_DMA_STAT_RBU | ENET_DMA_STAT_RO);
+        ENET_DMA_RPEN = 0U;
+        sg_diag.rx_rbu_recover_cnt++;
     }
 }
 
 uint16_t bsp_lan8720_receive_packet(uint8_t *p_buf, uint16_t max_len)
 {
-    extern enet_descriptors_struct *dma_current_rxdesc;
     uint32_t frame_len = 0U;
-    uint16_t i = 0U;
+    uint8_t drop_guard;
 
-    /* Check if a valid frame has been received */
-    frame_len = enet_rxframe_size_get();
-    if (frame_len <= 1U) {
-        return 0U;
-    }
+    for (drop_guard = 0U; drop_guard < ENET_RXBUF_NUM; drop_guard++) {
+        /* Check if a valid frame has been received */
+        frame_len = enet_rxframe_size_get();
+        if (frame_len == 0U) {
+            /* No frame ready in current descriptor; still ensure RxDMA is not stuck in RBU */
+            lan8720_resume_rxdma_if_needed();
+            return 0U;
+        }
 
-    if (frame_len > max_len) {
-        /* Drop frame if buffer is too small */
+        if (frame_len == 1U) {
+            /* Error / multi-descriptor frame was dropped by enet_rxframe_size_get() without resuming RBU */
+            sg_diag.rx_drop_cnt++;
+            lan8720_resume_rxdma_if_needed();
+            continue;
+        }
+
+        if (frame_len > max_len) {
+            /* Drop frame if buffer is too small */
+            enet_rxframe_drop();
+            sg_diag.rx_drop_cnt++;
+            lan8720_resume_rxdma_if_needed();
+            continue;
+        }
+
+        /* Copy received packet to user buffer */
+        if (SUCCESS == enet_frame_receive(p_buf, frame_len)) {
+            lan8720_resume_rxdma_if_needed();
+            return (uint16_t)frame_len;
+        }
+
+        /* Defensive drop if enet_frame_receive failed */
         enet_rxframe_drop();
-        return 0U;
-    }
-
-    // printf("[RX DESC] status: 0x%08lX\r\n", dma_current_rxdesc->status);
-
-    /* Copy received packet to user buffer */
-    if (SUCCESS == enet_frame_receive(p_buf, frame_len)) {
-        // printf("[ETH DMA] Received %d bytes\r\n", frame_len);
-
-        // printf("[ETH RX %dB]: ", frame_len);
-        // for (i = 0U; i < (frame_len < 42U ? frame_len : 42U); i++) {
-        //     printf("%02X ", p_buf[i]);
-        // }
-        // printf("\r\n");
-
-        return (uint16_t)frame_len;
+        sg_diag.rx_drop_cnt++;
+        lan8720_resume_rxdma_if_needed();
     }
 
     return 0U;
@@ -370,6 +489,7 @@ uint16_t bsp_lan8720_receive_packet(uint8_t *p_buf, uint16_t max_len)
 void bsp_lan8720_get_mac(uint8_t mac[6])
 {
     if (mac != NULL) {
+        lan8720_ensure_mac_init();
         memcpy(mac, sg_mac_address, 6);
     }
 }
